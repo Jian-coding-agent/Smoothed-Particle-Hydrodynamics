@@ -1,0 +1,97 @@
+{
+  "_comment": [
+    "Drip-irrigation micro-channel (滴灌微水道) -- straight square duct.",
+    "All lengths in metres, all coordinates on the 0.1 mm particle lattice.",
+    "Duct: 0.8 x 0.8 mm cross-section, 12 mm long (x 2.5 .. 14.5 mm, y 0.6 .. 1.4 mm, z 0 .. 0.8 mm).",
+    "Inlet chamber: 2.0 x 2.0 mm, water head 12 mm above the duct floor.",
+    "Outlet sump: 5 x 4 mm dry tray, floor level z = 0.",
+    "Gravity (+z is up, g = 9.8 m/s^2, hard-wired in the solver) drives the flow.",
+    "Generate with:  python tools\\geom2deck.py cases\\drip_microchannel\\case.json --sphbin cases\\drip_microchannel\\deck.sphbin --hsml 1e-4 --dt 2e-6",
+    "Run with the micro build: cuda\\build_micro\\sph_cuda.exe  (SPH_ETA=0,0  SPH_NU=1e-6)"
+  ],
+  "spacing": 0.0001,
+  "domain": {
+    "min": [-0.001, -0.001, -0.001],
+    "max": [0.021, 0.005, 0.013]
+  },
+  "parts": [
+    {
+      "name": "water",
+      "role": "fluid",
+      "geom": { "type": "box", "min": [0.0, 0.0, 0.0], "max": [0.002, 0.002, 0.012] }
+    },
+    {
+      "name": "water_duct",
+      "role": "fluid",
+      "geom": { "type": "box", "min": [0.0025, 0.0006, 0.0], "max": [0.0145, 0.0014, 0.0008] }
+    },
+
+    {
+      "name": "floor",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [-0.0004, -0.0004, -0.0004], "max": [0.02, 0.0044, -0.0001] }
+    },
+    {
+      "name": "chamber_wall_x0",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [-0.0004, -0.0004, 0.0], "max": [-0.0001, 0.0024, 0.0124] }
+    },
+    {
+      "name": "chamber_wall_y0",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0, -0.0004, 0.0], "max": [0.002, -0.0001, 0.0124] }
+    },
+    {
+      "name": "chamber_wall_y1",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0, 0.0021, 0.0], "max": [0.002, 0.0024, 0.0124] }
+    },
+    {
+      "name": "chamber_wall_x1_y0",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0021, -0.0004, 0.0], "max": [0.0024, 0.0005, 0.0124] }
+    },
+    {
+      "name": "chamber_wall_x1_y1",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0021, 0.0015, 0.0], "max": [0.0024, 0.0024, 0.0124] }
+    },
+    {
+      "name": "chamber_wall_x1_top",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0021, 0.0006, 0.0009], "max": [0.0024, 0.0014, 0.0124] }
+    },
+
+    {
+      "name": "duct_top",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0025, 0.0004, 0.0009], "max": [0.0145, 0.0016, 0.0012] }
+    },
+    {
+      "name": "duct_side_y0",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0025, 0.0004, 0.0], "max": [0.0145, 0.0005, 0.0008] }
+    },
+    {
+      "name": "duct_side_y1",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0025, 0.0015, 0.0], "max": [0.0145, 0.0016, 0.0008] }
+    },
+
+    {
+      "name": "sump_wall_x1",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0197, 0.0, 0.0], "max": [0.02, 0.004, 0.004] }
+    },
+    {
+      "name": "sump_wall_y0",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0146, -0.0004, 0.0], "max": [0.0196, -0.0001, 0.004] }
+    },
+    {
+      "name": "sump_wall_y1",
+      "role": "rigid",
+      "geom": { "type": "box", "min": [0.0146, 0.0041, 0.0], "max": [0.0196, 0.0044, 0.004] }
+    }
+  ]
+}

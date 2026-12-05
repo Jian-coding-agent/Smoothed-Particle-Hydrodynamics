@@ -4,7 +4,8 @@
 `.sphbin` container) from a domain box, a particle spacing, a fluid region and a
 set of CAD parts -- STL triangles or analytic boxes -- instead of a hand-written
 loop nest per block.  It reproduces the hand-written 8-hole gate deck particle
-for particle; see "验证" below.
+for particle; see "验证" below.  The C++/Qt front end organizes the same data as
+a **workspace**: shared `geometry/` plus named `simulations/<name>/` directories.
 
 ---
 
@@ -19,8 +20,9 @@ for particle; see "验证" below.
 
 ```
 tools/geom2deck.py    生成器（约 870 行，Python + numpy，无第三方依赖）
-cases/8hole_gate.json 8 孔闸门案例的几何描述（56 个 box）
-cases/make_8hole_gate.py  用参数重新生成上面那个 json
+cases/8hole_gate.json 8 孔闸门案例的旧式单文件几何描述（56 个 box）
+cases/8hole_gate_workspace/  同一案例的 workspace（共享 geometry + 两个 simulation）
+cases/make_8hole_gate.py  用参数重新生成旧式 json
 tools/test_geom2deck.py   自检（6 项，约 25 s）
 ```
 
@@ -36,7 +38,7 @@ FLOW-3D 的流程是：导入 STL → 定义组件（component）→ 划网格 �
 | 笛卡尔网格，单元可被部分占据，用**面积/体积分数**精确表示固体边界 | 只在格点上放粒子，固体边界是**半格宽的台阶** |
 | 粒子数由"流体单元内铺几层"决定 | 粒子位置 = 格点，间距 = hsml |
 | 读 STL，支持组件变换 | 读 STL（二进制/ASCII）+ 轴对齐 box，支持缩放/旋转/平移 |
-| 图形界面、网格无关性检查 | 命令行 + 统计输出（每块计数、体积比、流道尺寸） |
+| 图形界面、网格无关性检查 | 有纯 C++/Qt 前处理器（`tools/preprocessor/`）；网格无关性仍靠统计输出人工检查 |
 
 体积分数这一条在本求解器里补不上：`mass[i]` 是统一的 `ρ·dx³`，没有"部分质量"的概念。
 所以几何精度就停在半个粒子间距上，这是方法本身的限制，不是实现问题。
@@ -60,7 +62,49 @@ case 文件里 `"layers": N` 就是这件事：`N=0` 表示填满整个实体（
 
 ## 4. 用法
 
-### 4.1 写一个 case 文件
+### 4.1 Workspace（C++/Qt GUI 推荐）
+
+前处理器把共享几何和工况分开：
+
+```
+workspace/
+  workspace.json
+  geometry/geometry.json       domain、spacing、3D 部件和 layout
+  geometry/*.stl               示例：gate_upstream / gate_downstream / dam 弹性体
+  simulations/baseline/        boundary_conditions + initial_conditions + deck
+    simulation.json
+    server.json                 local/SSH compute target, solver, launcher
+  simulations/rigid_gates/
+    simulation.json
+    server.json
+```
+
+`geometry/geometry.json` 的部件只包含 `name` 和 `geom`；角色、`layers`、`rho`、
+`velocity`、`itype` 写在各 simulation 的 `boundary_conditions` 中。初始流体
+（例如 `water`）写在 `initial_conditions.fluid_regions`，只属于当前 simulation。
+每个 simulation 还有自己的 `server.json`，记录本工况的计算服务器、工作目录、
+solver 和 launcher；不同 simulation 可以指向不同机器。Workspace 卡片的“运行…”
+会通过 Windows OpenSSH 选择远程目录，把 `.sphbin` 和 solver 上传后直接/Slurm/PBS
+启动。属性检查器的“智能修改几何”可以把 box 对齐格点、收进计算域并修正反向/过薄盒体；
+“AI 修改”则把几何上下文发给可配置的 OpenAI-compatible 大模型，预览受约束的 JSON
+操作后再应用。计算域还可以把一对相对面设成 inlet/outlet；前处理会随 deck 导出
+`<deck>.bc.json`，外部求解器据此执行入口注入和出口删除。完整 schema 和示例见
+[`tools/preprocessor/README.md`](../tools/preprocessor/README.md#4-workspace-文件格式)。
+
+```bat
+:: 用 workspace 生成
+tools\preprocessor\build\bin\sph_deck_cli.exe ^
+  --workspace cases\8hole_gate_workspace --simulation baseline --sphbin input.sphbin
+
+:: 列出所有 simulation
+tools\preprocessor\build\bin\sph_deck_cli.exe ^
+  --workspace cases\8hole_gate_workspace --list-simulations
+```
+
+GUI 默认打开这个 workspace，左侧 Workspace 卡片切换 simulation；生成的 deck 默认
+写进对应的 `simulations/<name>/`。
+
+### 4.2 旧式单算例 JSON（geom2deck 兼容）
 
 ```json
 {
@@ -89,7 +133,7 @@ case 文件里 `"layers": N` 就是这件事：`N=0` 表示填满整个实体（
 
 其余可选字段：`itype`（覆盖默认值）、`rho`（默认 1000）、`velocity: [vx,vy,vz]`（默认 0）。
 
-### 4.2 生成
+### 4.3 生成
 
 ```bat
 python tools\geom2deck.py cases\8hole_gate.json --sphbin input.sphbin
@@ -105,6 +149,16 @@ python tools\geom2deck.py cases\8hole_gate.json --dump-stl tmp\stl
 - `--dump-stl` 把每个 box 部件写成 ASCII STL，并生成一个指向这些 STL 的
   `case_stl.json` —— 用它可以把同一个案例改走 STL 路径，验证两条路径等价。
 
+也可以直接打开 workspace（或旧式 JSON）的**纯 C++/Qt** 前处理器，预览几何并生成 deck：
+
+```bat
+tools\preprocessor\build.bat
+tools\preprocessor\run.bat
+```
+
+编译要求 Qt 6.5+ 的 MinGW 套件、CMake 和 Ninja，不需要 Python。构建与界面说明见
+[`tools/preprocessor/README.md`](../tools/preprocessor/README.md)。
+
 典型输出：
 
 ```
@@ -118,7 +172,7 @@ lattice 364 x 338 x 104 = 12,795,328 cells (12.2 MiB as bool), spacing 0.01 m
 total 3,715,828 particles, 2194.5 L of water, 396.9 MiB of deck
 ```
 
-### 4.3 跑
+### 4.4 跑
 
 ```bat
 cd cuda && build.bat && cd ..
@@ -131,7 +185,7 @@ cuda\build\sph_cuda.exe _local\geom\input_8hole.sphbin --fp32
 
 ## 5. 8 孔闸门案例：1300 行 → 56 个 box
 
-`1.cpp` 里这块几何是十段几乎一样的循环。在 case 文件里它是参数：
+`1.cpp` 里这块几何是十段几乎一样的循环。在 workspace 的 `geometry/` 里它是参数：
 
 ```
 水体    x[0.01,0.70] y[0.01,3.30] z[0.01,0.95]          70×330×95
@@ -161,6 +215,8 @@ check: identical particle sets
 
 4.44e-16 m 是 1 个 ulp：原程序写 `i*dx0+dx0`，本工具写 `x0+i*dx`，同一个格点、末位差 1。
 块内粒子顺序不同（求解器与顺序无关：邻域表、块划分都只看坐标和 itype）。
+C++ workspace 的 `baseline` 解析结果和旧式 `cases/8hole_gate.json` 也逐字节相同：
+`.sphbin` 416,172,864 B、文本 deck 211,709,020 B，SHA-256 均相同。
 
 更强的结论在**文本 deck** 上：`--out` 写出的 211,709,020 字节与 `1.cpp` 的
 `input.dat` **字节数相同**，两边的行做哈希排序后**逐行完全相同** —— 也就是
@@ -243,7 +299,9 @@ t=0 时邻居对数 187,250,782 完全相同 —— 两个 deck 是同一个算�
    `V_i` 数组，能把台阶误差从半格降到 ~0.1 格。要改求解器（`mass[i]` 现在是常量
    `ρdx³`），工作量中等。
 2. **直接读 STEP/IGES**：需要 OpenCASCADE，重；现实中先让 CAD 导出 STL 更划算。
-3. **图形化预览**：生成后把每块粒子的包围盒/切片画成 PNG，比看数字快。可以用
-   `--dump-stl` 的几何 + matplotlib 切片。
+3. ~~图形化预览~~ **已实现**：`tools/preprocessor/` 是一个纯 C++17/Qt 6 桌面前处理器，
+   可以直接编辑 workspace、切换 simulation、看 3D 几何并生成 deck；同一个程序的
+   “后处理”页签还能播放 `result*.sphbin` / `result*.dat` 点云。它用 C++ 重写了
+   本文的体素化逻辑，实测生成的 `.sphbin` 和文本 deck 都与 `geom2deck.py` 逐字节一致。
 4. **变间距（分级）布置**：远离关注区用 2dx、3dx 的粒子，粒子数能降一个量级；
    求解器要支持变 hsml，改动大。

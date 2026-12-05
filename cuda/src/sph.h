@@ -43,7 +43,8 @@ struct SphDims
     int nwall;      // rigid
     int nx, ny, nz; // neighbour grid
     int ncell;
-    double gx0, gy0, gz0;   // grid origin (cell edge = SPH_CS = 3*hsml)
+    double gx0, gy0, gz0;   // grid origin
+    double cs;              // runtime cell edge = 3*h0*h_cap (variable-h grid)
 
     // ------------------------------------------------------------------
     // Domain decomposition (D1).  A rank owns [0, num) and may also hold a
@@ -82,8 +83,12 @@ struct SphGridBox
 // ---------------------------------------------------------------------------
 // Physical / scheme constants (1.cpp main())
 // ---------------------------------------------------------------------------
+#ifndef SPH_HSML
 #define SPH_HSML   0.01
+#endif
+#ifndef SPH_DT
 #define SPH_DT     0.00001
+#endif
 #define SPH_C0     48.0
 #define SPH_LAMD   13333333.0
 #define SPH_MUYOU  2222222.0
@@ -170,6 +175,17 @@ struct SphPtrsT
     Real* SurF;
     Real* SurFD;
     Real* drhodt;
+    // Per-particle smoothing length (fluid: h0*(rho0/rho)^(1/3), capped;
+    // solids/walls: h0).  The neighbour grid uses cs = 3*h0*h_cap.
+    Real* h;
+    // Numerical cavitation marker (0 = liquid, 1 = cavity seed).  Seeded once
+    // from the neighbour count; used by k_prepare to blend p toward p_vap.
+    Real* alpha;
+    // Diagnostic only (Adami/legacy rigid walls): weighted sum of the fluid-wall
+    // interface pressure PM and its kernel weight.  After pass1 the finalize
+    // kernel turns p[q] into the contact pressure so the result writer can show
+    // the fluid load on the pipes / impeller.  Never read by the physics.
+    Real* wallW;
 
     Real* A;        // [9*NUM]
     Real* F;        // [9*NUM]
@@ -388,7 +404,7 @@ __device__ __forceinline__ Real sph_min(Real mi, Real mj) { return mi >= mj ? mj
 template <class Real>
 __device__ __forceinline__ int sph_cell(const SphPtrsT<Real>& s, Real x, Real y, Real z)
 {
-    const Real inv = Real(1.0) / Real(SPH_CS);
+    const Real inv = Real(1.0) / Real(s.d.cs);
     const SphDims& d = s.d;
     int ix = (int)floor((x - Real(d.gx0)) * inv); if (ix < 0) ix = 0; if (ix >= d.nx) ix = d.nx - 1;
     int iy = (int)floor((y - Real(d.gy0)) * inv); if (iy < 0) iy = 0; if (iy >= d.ny) iy = d.ny - 1;
@@ -454,6 +470,22 @@ extern int sph_sorted_threads;
 // float 0.01 is not 0.01 and loses the whole first lattice layer in fp64.
 extern int sph_use_soldbox;
 void sph_set_soldbox(int on, double z, double y0, double y1);
+// ---------------------------------------------------------------------------
+// Prescribed rotor (single-GPU path).  Every step, before the position update,
+// the particles whose itype equals the rotor tag get the velocity of a rigid
+// rotation about the given axis:
+//     v = omega * (axis x (x - center))
+// The pass1_fluid wall branch then uses the wall's velocity in the mirror term
+// (a wall at rest is bit-identical to before) and accumulates the equal-and-
+// opposite fluid force on rotor particles into a per-particle torque scratch.
+// SPH_ROTOR="cx,cy,cz,ax,ay,az,omega", SPH_ROTOR_TAG=itype (default -3).
+// Not supported on the decomposed (SPH_RANKS) path or with checkpoints.
+// ---------------------------------------------------------------------------
+void sph_set_rotor(int on, double cx, double cy, double cz,
+                   double ax, double ay, double az, double omega, double tag);
+void sph_set_rotor_torq(void* dev_ptr);
+void sph_set_rotor_vecn0(void* dev_ptr);
+void sph_apply_rotor();
 // Re-copy the clamp to the current device's __device__ symbols (D1: one per
 // rank, after cudaSetDevice; each device has its own copy).
 void sph_apply_soldbox();
@@ -462,6 +494,49 @@ void sph_apply_soldbox();
 int gra_fallback_count();
 
 template <class Real> void launch_cell_hist(SphPtrsT<Real> s, int* d_count, int* d_solid, int* d_fluid, cudaStream_t st);
+// Prescribed rotor: v = omega * (axis x (x - center)) for itype == rotor tag,
+// and the per-step reduction of the accumulated rotor torque (see sph_set_rotor).
+// theta is the current rotation angle omega * (absolute step) * dt: k_rotor_v
+// rotates the particles' initial surface normals by it so the mirror boundary
+// condition follows the rotating geometry.
+template <class Real> void launch_rotor_v(SphPtrsT<Real> s, Real theta, Real omega, Real dtheta, cudaStream_t st);
+template <class Real> void launch_rotor_unrotate(SphPtrsT<Real> s, Real theta, cudaStream_t st);
+void sph_set_nu(double nu);
+// Artificial pair viscosity (interior, surface/wall).  Defaults are the two
+// constants of the reference solver (2e-5 / 1e-3 m^2/s); SPH_ETA overrides them
+// so that a micro-scale case can run on its physical SPH_NU alone.
+void sph_set_eta(double eta_int, double eta_surf);
+void sph_set_rotor_omega(double om);
+// 1 = dynamic boundary particles for rigid walls (Crespo et al. 2007).
+void sph_set_wall_dbp(int on);
+// 1 = Adami et al. (2012) generalized wall ghost state (thin-wall alternative).
+void sph_set_wall_adami(int on);
+// Optional cavitation / p_vap platform.  p_vap is the vapor-cavity pressure in
+// Pa gauge (<= 0; 0 reproduces the shipped p>=0 free-surface clamp exactly).
+// rho_min is the density floor of the continuity update (default 960).  The two
+// are consistent when rho_min = 1000 + p_vap/c0^2; the host derives rho_min from
+// SPH_P_VAP when SPH_RHO_MIN is not given.
+void sph_set_p_vap(double p_vap);
+void sph_set_rho_min(double rho_min);
+// Numerical cavitation density for the alpha-seeded cavity particles (EoSB
+// volume closure).  Default = rho_min (the old 4.5 % behaviour).
+void sph_set_rho_cav(double rho_cav);
+// 1 = impose the vapor pressure p_vap on the free-surface particles inside the
+// pump cavity zone (a p_vap cavity boundary, i.e. the boundary half of the
+// EoSB model).  0 = off (shipped behaviour).  Active only when p_vap < 0.
+void sph_set_cav_bc(int on);
+// 1 = alpha cavity marker: every particle inside the geometric seed radius
+// (SPH_CAV_SEED_R, default 0.045 m around the eye; 0.105 m covers the casing)
+// is marked as a numerical vapor cavity, given rho_cav and blended toward
+// p_vap.  The open tank is outside the seed radius.
+void sph_set_cav_alpha(int on);
+void sph_set_cav_seed_r(double r);
+// Relaxation time of the dynamic alpha cavitation source (seconds).
+void sph_set_cav_tau(double tau);
+// Variable-h cap: h_i/h0 is clamped to [1/cap, cap]; the grid cell is
+// 3*h0*cap.  Default 1.5 (volume ratio up to 3.4x).
+void sph_set_h_cap(double cap);
+template <class Real> void launch_torq_reduce(const Real* torq, int num, double* out, cudaStream_t st);
 // P15: device-wide CUB scan; d_tmp/	mp_bytes are the caller's scratch
 void launch_cell_scan(int* d_cellStart, int* d_count, int ncell, int*& d_tmp,
                       size_t& tmp_bytes, cudaStream_t st);
@@ -476,6 +551,8 @@ template <class Real> void launch_bench_loads(SphPtrsT<Real> s, Real* out, bool 
 template <class Real> void launch_build_solid_pack(SphPtrsT<Real> s, cudaStream_t st);
 // A4: refresh the float position copy the neighbour test pre-filters with
 template <class Real> void launch_copy_xf(SphPtrsT<Real> s, cudaStream_t st);
+// Seed the alpha cavity marker from the neighbour count (call after build_cells)
+template <class Real> void launch_cavity_seed(SphPtrsT<Real> s, cudaStream_t st);
 // A3: two passes over the reference configuration (count, then fill)
 template <class Real> void launch_solid_pair_count(SphPtrsT<Real> s, int* d_cnt, cudaStream_t st);
 template <class Real> void launch_solid_pair_fill(SphPtrsT<Real> s, int* d_cur, cudaStream_t st);
@@ -490,6 +567,8 @@ template <class Real> void launch_pass1_solid(SphPtrsT<Real> s, cudaStream_t st)
 template <class Real> void launch_pass2_fluid(SphPtrsT<Real> s, cudaStream_t st);
 template <class Real> void launch_pass2_solid(SphPtrsT<Real> s, cudaStream_t st);
 template <class Real> void launch_update_fluid(SphPtrsT<Real> s, cudaStream_t st);
+template <class Real> void launch_update_wall(SphPtrsT<Real> s, cudaStream_t st);
+template <class Real> void launch_finalize_wall_p(SphPtrsT<Real> s, cudaStream_t st);
 template <class Real> void launch_update_solid(SphPtrsT<Real> s, cudaStream_t st);
 template <class Real> void launch_update_pos(SphPtrsT<Real> s, cudaStream_t st);
 template <class Real> void launch_constitution(SphPtrsT<Real> s, cudaStream_t st);

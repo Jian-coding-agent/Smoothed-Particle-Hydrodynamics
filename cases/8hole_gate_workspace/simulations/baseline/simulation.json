@@ -1,0 +1,49 @@
+{
+    "boundary_conditions": {
+        "dam": {
+            "role": "elastic"
+        },
+        "gate_downstream": {
+            "role": "elastic"
+        },
+        "wall_downstream": {
+            "role": "rigid"
+        },
+        "wall_floor": {
+            "role": "rigid"
+        },
+        "wall_left": {
+            "role": "rigid"
+        },
+        "wall_upstream": {
+            "role": "rigid"
+        }
+    },
+    "deck": {
+        "dt": 1e-05,
+        "hsml": 0.01
+    },
+    "format": "sph-simulation",
+    "initial_conditions": {
+        "fluid_regions": [
+            {
+                "geom": {
+                    "max": [
+                        0.7,
+                        3.3,
+                        0.95
+                    ],
+                    "min": [
+                        0.01,
+                        0.01,
+                        0.01
+                    ],
+                    "type": "box"
+                },
+                "name": "water"
+            }
+        ]
+    },
+    "name": "baseline",
+    "version": 1
+}

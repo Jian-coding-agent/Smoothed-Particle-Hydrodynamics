@@ -1,0 +1,55 @@
+{
+    "boundary_conditions": {
+        "dam": {
+            "role": "rigid"
+        },
+        "gate_downstream": {
+            "role": "rigid"
+        },
+        "wall_downstream": {
+            "role": "rigid"
+        },
+        "wall_floor": {
+            "role": "rigid"
+        },
+        "wall_left": {
+            "role": "rigid"
+        },
+        "wall_upstream": {
+            "role": "rigid"
+        }
+    },
+    "deck": {
+        "dt": 1e-05,
+        "hsml": 0.01
+    },
+    "format": "sph-simulation",
+    "initial_conditions": {
+        "fluid_regions": [
+            {
+                "name": "water",
+                "geom": {
+                    "type": "box",
+                    "min": [
+                        0.01,
+                        0.01,
+                        0.01
+                    ],
+                    "max": [
+                        0.7,
+                        3.3,
+                        0.95
+                    ]
+                },
+                "rho": 1000,
+                "velocity": [
+                    0,
+                    0,
+                    0
+                ]
+            }
+        ]
+    },
+    "name": "one-gate",
+    "version": 1
+}

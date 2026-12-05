@@ -1,0 +1,99 @@
+{
+    "domain": {
+        "max": [
+            3.6,
+            3.34,
+            1
+        ],
+        "min": [
+            -0.03,
+            -0.03,
+            -0.03
+        ]
+    },
+    "format": "sph-geometry",
+    "parts": [
+        {
+            "geom": {
+                "file": "gate_downstream.stl",
+                "scale": 1,
+                "type": "stl"
+            },
+            "name": "gate_downstream"
+        },
+        {
+            "geom": {
+                "file": "dam.stl",
+                "scale": 1,
+                "type": "stl"
+            },
+            "name": "dam"
+        },
+        {
+            "geom": {
+                "max": [
+                    3.6,
+                    3.34,
+                    0
+                ],
+                "min": [
+                    -0.03,
+                    -0.03,
+                    -0.03
+                ],
+                "type": "box"
+            },
+            "name": "wall_floor"
+        },
+        {
+            "geom": {
+                "max": [
+                    3.6,
+                    0,
+                    1
+                ],
+                "min": [
+                    -0.03,
+                    -0.03,
+                    0.01
+                ],
+                "type": "box"
+            },
+            "name": "wall_upstream"
+        },
+        {
+            "geom": {
+                "max": [
+                    3.6,
+                    3.34,
+                    1
+                ],
+                "min": [
+                    -0.03,
+                    3.31,
+                    0.01
+                ],
+                "type": "box"
+            },
+            "name": "wall_downstream"
+        },
+        {
+            "geom": {
+                "max": [
+                    0,
+                    3.3,
+                    1
+                ],
+                "min": [
+                    -0.03,
+                    0.01,
+                    0.01
+                ],
+                "type": "box"
+            },
+            "name": "wall_left"
+        }
+    ],
+    "spacing": 0.01,
+    "version": 1
+}

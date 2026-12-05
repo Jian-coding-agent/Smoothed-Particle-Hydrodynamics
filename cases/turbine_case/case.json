@@ -1,0 +1,325 @@
+{
+  "spacing": 0.005,
+  "domain": {
+    "min": [
+      -0.3,
+      -0.005,
+      -0.05
+    ],
+    "max": [
+      0.55,
+      0.065,
+      0.9
+    ]
+  },
+  "parts": [
+    {
+      "name": "slab_back",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.3,
+            -0.005,
+            -0.05,
+            0.55,
+            0.015,
+            0.9
+          ]
+        ]
+      }
+    },
+    {
+      "name": "slab_front",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.3,
+            0.045,
+            -0.05,
+            0.55,
+            0.065,
+            0.9
+          ]
+        ]
+      }
+    },
+    {
+      "name": "runner_hub",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\hub.stl",
+        "seal": 1
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_00",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_00.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_01",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_01.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_02",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_02.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_03",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_03.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_04",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_04.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_05",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_05.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_06",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_06.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_07",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_07.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_08",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_08.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_09",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_09.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_10",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_10.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_11",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_11.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_12",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_12.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_13",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_13.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_14",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_14.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_15",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_15.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_16",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_16.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "bucket_17",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\bucket_17.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "floor",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.3,
+            -0.005,
+            -0.05,
+            0.55,
+            0.065,
+            -0.04
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_right",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.54,
+            -0.005,
+            -0.04,
+            0.55,
+            0.065,
+            0.9
+          ]
+        ]
+      }
+    },
+    {
+      "name": "tank_left",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.3,
+            -0.005,
+            -0.04,
+            -0.29,
+            0.065,
+            0.9
+          ]
+        ]
+      }
+    },
+    {
+      "name": "tank_right_low",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.13,
+            -0.005,
+            -0.04,
+            -0.12,
+            0.065,
+            -0.02
+          ]
+        ]
+      }
+    },
+    {
+      "name": "tank_right_high",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.13,
+            -0.005,
+            0.0,
+            -0.12,
+            0.065,
+            0.9
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_tank",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.29,
+            0.015,
+            -0.03,
+            -0.13,
+            0.045,
+            0.8
+          ]
+        ]
+      }
+    }
+  ]
+}

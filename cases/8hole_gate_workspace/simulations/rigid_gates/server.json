@@ -1,0 +1,20 @@
+{
+    "account": "",
+    "env": {
+    },
+    "format": "sph-server",
+    "host": "",
+    "launcher": "direct",
+    "local_solver": "",
+    "mode": "local",
+    "name": "local",
+    "notes": "示例使用本机；这个 simulation 可以改成另一台计算服务器。",
+    "partition": "",
+    "port": 22,
+    "solver": "cuda/build/sph_cuda.exe",
+    "solver_args": "--fp32",
+    "submit_args": "",
+    "user": "",
+    "version": 1,
+    "workdir": ""
+}

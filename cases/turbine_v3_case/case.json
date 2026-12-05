@@ -1,0 +1,492 @@
+{
+  "spacing": 0.005,
+  "domain": {
+    "min": [
+      -0.55,
+      -0.005,
+      -0.06
+    ],
+    "max": [
+      1.15,
+      0.065,
+      0.8
+    ]
+  },
+  "parts": [
+    {
+      "name": "slab_back",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.55,
+            -0.005,
+            -0.06,
+            1.15,
+            0.015,
+            0.8
+          ]
+        ]
+      }
+    },
+    {
+      "name": "slab_front",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.55,
+            0.045,
+            -0.06,
+            1.15,
+            0.065,
+            0.8
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_left",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.55,
+            -0.005,
+            -0.05,
+            -0.54,
+            0.065,
+            0.78
+          ]
+        ]
+      }
+    },
+    {
+      "name": "runner_hub",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\hub.stl",
+        "seal": 1
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_00",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_00.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_00",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_00.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_01",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_01.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_01",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_01.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_02",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_02.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_02",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_02.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_03",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_03.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_03",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_03.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_04",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_04.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_04",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_04.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_05",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_05.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_05",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_05.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_06",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_06.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_06",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_06.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_07",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_07.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_07",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_07.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_08",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_08.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_08",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_08.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_09",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_09.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_09",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_09.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_10",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_10.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_10",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_10.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_11",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_11.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_11",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_11.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_12",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_12.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_12",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_12.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_13",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_13.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_13",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_13.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_14",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_14.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_14",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_14.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_15",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_15.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_15",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_15.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_16",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_16.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_16",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_16.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "cup_17",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cup_17.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "strut_17",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\strut_17.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "floor",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.55,
+            -0.005,
+            -0.06,
+            1.15,
+            0.065,
+            -0.05
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ceiling",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.55,
+            -0.005,
+            0.78,
+            1.15,
+            0.065,
+            0.8
+          ]
+        ]
+      }
+    },
+    {
+      "name": "gate",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.72,
+            -0.005,
+            0.04,
+            0.73,
+            0.065,
+            0.78
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_right",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            1.14,
+            -0.005,
+            -0.05,
+            1.15,
+            0.065,
+            0.78
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_upstream",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.54,
+            0.015,
+            -0.05,
+            0.26,
+            0.045,
+            0.42
+          ]
+        ]
+      },
+      "velocity": [
+        0.25,
+        0.0,
+        0.0
+      ]
+    }
+  ]
+}

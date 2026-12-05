@@ -50,6 +50,82 @@ static bool g_ckpt_wanted = false;   // any checkpoint in play -> hash the deck
 // The solid wall clamp as the user asked for it (main() parses it).  The device
 // only ever sees a copy; a resume is compared against these host values.
 static double g_soldbox_z = 0.01, g_soldbox_y0 = 0.0, g_soldbox_y1 = 3.31;
+// How far the neighbour grid is grown beyond the deck's bounding box, on top of
+// one cell (SPH_CS).  0.02 m suits the 1 m cases and is the shipped default; a
+// 0.1 mm micro-channel deck would otherwise get a grid hundreds of cells larger
+// than the flow in every direction (the cell sort runs over all of them every
+// step).  SPH_GRID_MARGIN overrides it.
+static double g_grid_margin = 0.02;
+// Prescribed rotor as parsed from SPH_ROTOR="cx,cy,cz,ax,ay,az,omega" (see
+// sph.h).  The device sees a copy installed by sph_set_rotor; these host
+// values are kept for the start-up report.  Checkpoints and the decomposed
+// (SPH_RANKS) path are refused while a rotor is active.
+static int    g_rotor_on = 0;
+// DBP: 1 = dynamic boundary particles for rigid walls (Crespo et al. 2007).
+static int    g_wall_dbp = 0;
+static int    g_wall_adami = 0;
+static double g_rotor_cx = 0.0, g_rotor_cy = 0.0, g_rotor_cz = 0.0;
+static double g_rotor_ax = 0.0, g_rotor_ay = 0.0, g_rotor_az = 1.0;
+static double g_rotor_om = 0.0;
+static double g_rotor_tag = -3.0;
+static double g_rotor_torque = 0.0;   // last completed step, N*m about the axis
+static double g_rotor_torq_win = 0.0; // per-window accumulator (diagnostic)
+static int    g_rotor_free = 0;       // SPH_ROTOR_FREE: rigid-body integration
+static double g_rotor_omega = 0.0;    // current angular speed (free mode)
+static double g_rotor_theta = 0.0;    // accumulated angle (free mode)
+static double g_rotor_I = 0.0;        // moment of inertia about the axis
+static double g_rotor_mu = 0.0;       // bearing friction, N*m per rad/s
+
+// Optional cavitation / p_vap platform (SPH_P_VAP, SPH_RHO_MIN).  Defaults
+// reproduce the shipped p>=0 free-surface clamp and rho>=960 floor exactly.
+// The device symbols are per-GPU, so apply_cavitation() must follow every
+// cudaSetDevice().
+static double g_p_vap = 0.0;
+static double g_rho_min = 960.0;
+static double g_rho_cav = 960.0;
+static int    g_cav_bc = 0;
+static int    g_cav_alpha = 0;
+static double g_cav_seed_r = 0.045;
+static double g_cav_tau = 2e-4;
+// Variable-h cap: h_i/h0 in [1/cap, cap]; the grid cell is 3*h0*cap.
+// 1.0 = the original fixed-h behaviour.
+static double g_h_cap = 1.0;
+static double h_cell_size() { return 3.0 * SPH_HSML * g_h_cap; }
+static void apply_cavitation()
+{
+    sph_set_p_vap(g_p_vap);
+    sph_set_rho_min(g_rho_min);
+    sph_set_rho_cav(g_rho_cav);
+    sph_set_cav_bc(g_cav_bc);
+    sph_set_cav_alpha(g_cav_alpha);
+    sph_set_cav_seed_r(g_cav_seed_r);
+    sph_set_cav_tau(g_cav_tau);
+    sph_set_h_cap(g_h_cap);
+}
+
+// Advance the rotor state for the step that is about to run and hand back the
+// theta/omega k_rotor_v should apply.  Prescribed mode: omega = SPH_ROTOR's
+// value, theta = omega * (absolute step) * dt.  Free mode: omega integrates
+// the (async-lagged) fluid torque with linear bearing friction.
+static double g_rotor_apply_theta = 0.0, g_rotor_apply_omega = 0.0, g_rotor_dtheta = 0.0;
+static void rotor_advance(long long itime)
+{
+    if (g_rotor_free)
+    {
+        g_rotor_apply_omega = g_rotor_omega;
+        g_rotor_dtheta = g_rotor_omega * SPH_DT;
+        g_rotor_omega += (g_rotor_torque - g_rotor_mu * g_rotor_omega)
+                         * SPH_DT / g_rotor_I;
+        g_rotor_theta += g_rotor_omega * SPH_DT;
+        g_rotor_apply_theta = g_rotor_theta;
+    }
+    else
+    {
+        g_rotor_apply_omega = g_rotor_om;
+        g_rotor_apply_theta = g_rotor_om * (double)(itime + 1) * SPH_DT;
+        g_rotor_dtheta = g_rotor_om * SPH_DT;
+    }
+}
 
 // FNV-1a over raw bytes: catches "resumed against the wrong deck".
 static uint64_t sph_fnv1a(uint64_t h, const void* p, size_t n)
@@ -62,7 +138,9 @@ static const uint64_t SPH_FNV_OFFSET = 14695981039346656037ULL;
 
 // Fingerprint of the deck's constant columns (mass, itype, X0, rho0).  Both
 // checkpoint containers use it, so a resume with a different deck is refused
-// before any state is touched.
+// before any state is touched.  When a rotor is prescribed, its parameters
+// are physics too and are folded into the hash, so resuming with a different
+// SPH_ROTOR (or without one) is refused the same way.
 static uint64_t sph_deck_fingerprint(const std::vector<double>& rows, int num)
 {
     const int nf = 14;
@@ -74,6 +152,17 @@ static uint64_t sph_deck_fingerprint(const std::vector<double>& rows, int num)
         h = sph_fnv1a(h, &rows[b + 9], 8);       // itype
         h = sph_fnv1a(h, &rows[b + 10], 3 * 8);  // X0
         h = sph_fnv1a(h, &rows[b + 13], 8);      // rho0
+    }
+    if (g_rotor_on)
+    {
+        h = sph_fnv1a(h, &g_rotor_cx, 8);
+        h = sph_fnv1a(h, &g_rotor_cy, 8);
+        h = sph_fnv1a(h, &g_rotor_cz, 8);
+        h = sph_fnv1a(h, &g_rotor_ax, 8);
+        h = sph_fnv1a(h, &g_rotor_ay, 8);
+        h = sph_fnv1a(h, &g_rotor_az, 8);
+        h = sph_fnv1a(h, &g_rotor_om, 8);
+        h = sph_fnv1a(h, &g_rotor_tag, 8);
     }
     return h;
 }
@@ -187,10 +276,14 @@ struct Solver
     size_t d_scan_bytes = 0;
     Real* d_sumvecn = nullptr;
     Real* d_a = nullptr;
+    Real*   d_torq     = nullptr;   // per-particle rotor torque scratch (SPH_ROTOR)
+    double* d_torq_sum = nullptr;   // per-step reduction target (one double)
+    Real*   d_vecn0    = nullptr;   // rotor surface normals at t = 0 (SPH_ROTOR)
 
     std::vector<double> ox, oy, oz, op;   // output staging, filled per result file
     std::vector<double> itype_host;       // itype of every record (constant)
     bool dump_step = false;
+    long long dump_at = 0;  // SPH_DUMP_AT: absolute step whose state is dumped (0 = start)
     bool dump_a = false;
     uint64_t deck_fp = 0;   // fingerprint of the deck's constant columns (checkpoint)
     int      nfb     = 0;   // GraCorrec fallbacks (C8), carried through a checkpoint
@@ -240,6 +333,15 @@ struct Solver
         g.SurF   = dev_alloc_real(n1);
         g.SurFD  = dev_alloc_real(n1);
         g.drhodt = dev_alloc_real(n1);
+        g.wallW  = dev_alloc_real(n1);
+        CUDA_CHECK(cudaMemset(g.wallW, 0, n1 * sizeof(Real)));
+        g.alpha  = dev_alloc_real(n1);
+        CUDA_CHECK(cudaMemset(g.alpha, 0, n1 * sizeof(Real)));
+        g.h      = dev_alloc_real(n1);
+        {
+            std::vector<Real> h0v(n1, Real(SPH_HSML));
+            CUDA_CHECK(cudaMemcpy(g.h, h0v.data(), n1 * sizeof(Real), cudaMemcpyHostToDevice));
+        }
 
         g.A      = dev_alloc_real(n9);
         g.F      = dev_alloc_real(n9);
@@ -294,6 +396,16 @@ struct Solver
         d_nbr     = (int*)dev_alloc(g.d.num * sizeof(int));
         d_sumvecn = dev_alloc_real(n3);
         d_a       = dev_alloc_real(n9);
+
+        // rotor torque scratch: zeroed before pass1 each step, reduced after it
+        d_torq     = dev_alloc_real_raw(g.d.num);
+        d_torq_sum = (double*)dev_alloc(sizeof(double));
+        d_vecn0    = dev_alloc_real_raw(n3);
+        if (g_rotor_on)
+        {
+            sph_set_rotor_torq((void*)d_torq);
+            sph_set_rotor_vecn0((void*)d_vecn0);
+        }
     }
     // ------------------------------------------------------------------
     // Repartition: drop every device buffer so the next finish_deck() can
@@ -306,18 +418,19 @@ struct Solver
     {
         void* ptrs[] = {
             g.x, g.vx, g.X0, g.vecn, g.PIJW, g.SForce, g.dvxdt, g.viscos,
-            g.rho, g.irho, g.rho0, g.mass, g.p, g.itype, g.SurF, g.SurFD, g.drhodt,
+            g.rho, g.irho, g.rho0, g.mass, g.p, g.itype, g.SurF, g.SurFD, g.drhodt, g.alpha, g.h,
             g.A, g.F, g.DFdt, g.Pia, g.solidPack,
             g.sCnt, g.sQ, g.sG, g.sB, g.sD,
             g.fnbr, g.fcnt,
             g.cellStart, g.cellCur, g.cellSolid, g.cellFluid, g.sorted,
             g.xf, g.u, g.xc, g.rhoc, g.gid,
-            d_niac, d_nbr, d_sumvecn, d_a, d_scan_tmp
+            d_niac, d_nbr, d_sumvecn, d_a, d_scan_tmp, d_torq, d_torq_sum, d_vecn0
         };
         for (void* p : ptrs) if (p) cudaFree(p);
         g = SphPtrsT<Real>();
         d_niac = nullptr; d_nbr = nullptr; d_sumvecn = nullptr; d_a = nullptr;
         d_scan_tmp = nullptr; d_scan_bytes = 0;
+        d_torq = nullptr; d_torq_sum = nullptr; d_vecn0 = nullptr;
     }
 
     // ---------------- input ----------------
@@ -457,8 +570,9 @@ struct Solver
                 if (v < mn[c]) mn[c] = v;
                 if (v > mx[c]) mx[c] = v;
             }
-        const double cs = SPH_CS;
-        const double margin = cs + 0.02;
+        const double cs = h_cell_size();
+        g.d.cs = cs;
+        const double margin = cs + g_grid_margin;
         if (fixed_grid)
         {
             g.d.gx0 = fixed->org[0]; g.d.gy0 = fixed->org[1]; g.d.gz0 = fixed->org[2];
@@ -491,6 +605,45 @@ struct Solver
         };
         up3(g.x, 0); up3(g.vx, 4); up3(g.X0, 10);
 
+        // Elastic rotor: the body starts at the prescribed rigid velocity
+        // v = omega x r.  k_rotor_v carries the velocity *deviation* from the
+        // rigid rotation across a step (e = v - omega x r, rotated with the body
+        // and re-added at the new position), so a body that starts at rest keeps
+        // e = -omega x r forever: the position update then subtracts exactly the
+        // rotation the kernel is meant to apply and the impeller never turns.
+        // That is the "applied rotation does not hold" symptom (measured: 0 rad
+        // after 5 steps at 25 rad/s, i.e. every step's dtheta cancelled in full).
+        // A driven impeller is already at speed at t = 0, so this is also the
+        // physical initial condition.
+        if (g_rotor_on && g_rotor_tag < -10.0)
+        {
+            int n = 0;
+            // t3 still holds X0 here (the last up3 above), so refill it with the
+            // deck velocities before overwriting the rotor rows -- otherwise the
+            // upload would put X0 into vx for every other particle and the whole
+            // domain would "expand" at 1/s (measured on the pump case: v = x).
+            up3(g.vx, 4);
+            for (int i = 0; i < numAll; ++i)
+            {
+                const double* r = &rows[(size_t)i * nf];
+                if (r[9] != g_rotor_tag) continue;
+                const double rx = r[0] - g_rotor_cx;
+                const double ry = r[1] - g_rotor_cy;
+                const double rz = r[2] - g_rotor_cz;
+                t3[i]              = (Real)(g_rotor_om * (g_rotor_ay * rz - g_rotor_az * ry));
+                t3[(size_t)numAll + i] = (Real)(g_rotor_om * (g_rotor_az * rx - g_rotor_ax * rz));
+                t3[2 * (size_t)numAll + i] = (Real)(g_rotor_om * (g_rotor_ax * ry - g_rotor_ay * rx));
+                ++n;
+            }
+            if (n > 0)
+            {
+                CUDA_CHECK(cudaMemcpy(g.vx, t3.data(), t3.size() * sizeof(Real),
+                                      cudaMemcpyHostToDevice));
+                printf("[rotor] elastic: %d particles start at omega x r (%.4f rad/s)\n",
+                       n, g_rotor_om);
+            }
+        }
+
         std::vector<Real> t1(numAll);
         auto up1 = [&](Real* dst, int c)
         {
@@ -503,7 +656,7 @@ struct Solver
         for (int i = 0; i < numAll; ++i)
         {
             double r = rows[(size_t)i * nf + 7];
-            if (r < 960.0) r = 960.0;
+            if (r < g_rho_min) r = g_rho_min;
             t1[i] = (Real)r;
         }
         CUDA_CHECK(cudaMemcpy(g.rho, t1.data(), t1.size() * sizeof(Real), cudaMemcpyHostToDevice));
@@ -528,6 +681,25 @@ struct Solver
         // The decomposed driver hashes the whole deck itself (the rank rows are
         // only a slice).
         if (g_ckpt_wanted && numAll == num) deck_fp = sph_deck_fingerprint(rows, num);
+
+        // Free rotor: moment of inertia about the prescribed axis, from the
+        // deck geometry (unless SPH_ROTOR_INERTIA overrides it).
+        if (g_rotor_on && g_rotor_free && g_rotor_I <= 0.0)
+        {
+            double I = 0.0;
+            for (int i = 0; i < num; ++i)
+            {
+                const double* r = &rows[(size_t)i * nf];
+                if (r[9] != g_rotor_tag) continue;
+                const double rx = r[0] - g_rotor_cx;
+                const double ry = r[1] - g_rotor_cy;
+                const double rz = r[2] - g_rotor_cz;
+                const double adot = rx * g_rotor_ax + ry * g_rotor_ay + rz * g_rotor_az;
+                I += r[8] * ((rx * rx + ry * ry + rz * rz) - adot * adot);
+            }
+            g_rotor_I = I;
+            printf("[rotor] free: inertia=%.6f kg.m2 (from the deck)\n", g_rotor_I);
+        }
 
         // The solid clamp defaults follow the 3.7M case (y1 = 3.31).  A deck
         // whose structure reaches beyond that would have every particle above
@@ -783,7 +955,7 @@ struct Solver
     // particle sitting on a cell face is binned identically in the fp32 build too
     int host_cell(Real x, Real y, Real z)
     {
-        const Real inv = Real(1.0) / Real(SPH_CS);
+        const Real inv = Real(1.0) / Real(g.d.cs);
         int ix = (int)floor((x - Real(g.d.gx0)) * inv); if (ix < 0) ix = 0; if (ix >= g.d.nx) ix = g.d.nx - 1;
         int iy = (int)floor((y - Real(g.d.gy0)) * inv); if (iy < 0) iy = 0; if (iy >= g.d.ny) iy = g.d.ny - 1;
         int iz = (int)floor((z - Real(g.d.gz0)) * inv); if (iz < 0) iz = 0; if (iz >= g.d.nz) iz = g.d.nz - 1;
@@ -825,7 +997,7 @@ struct Solver
     // ---------------- one time step ----------------
     void step(int itime)
     {
-        const bool dump = (dump_step && itime == 0);
+        const bool dump = (dump_step && itime == dump_at);
 
         launch_prepare(g, 0);
 
@@ -837,7 +1009,30 @@ struct Solver
         launch_cell_scatter(g, g.cellCur, 0);
         launch_cell_sort(g.cellStart, g.sorted, g.d.ncell, g.gid, 0);
 
+        if (g_rotor_on)
+            CUDA_CHECK(cudaMemsetAsync(d_torq, 0, (size_t)g.d.num * sizeof(Real), 0));
+        if (g_wall_dbp && g.d.num > g.d.nall)
+            CUDA_CHECK(cudaMemsetAsync(g.drhodt + g.d.nall, 0,
+                                       (size_t)(g.d.num - g.d.nall) * sizeof(Real), 0));
+        if (g.d.num > g.d.nall)
+            CUDA_CHECK(cudaMemsetAsync(g.wallW + g.d.nall, 0,
+                                       (size_t)(g.d.num - g.d.nall) * sizeof(Real), 0));
+
         launch_pass1(g, 0);
+        if (g_rotor_on)
+        {
+            // per-step torque: reduce, grab, reset (the copy lands on the
+            // stream; the host reads the value it has when it needs it)
+            launch_torq_reduce(d_torq, g.d.num, d_torq_sum, 0);
+            CUDA_CHECK(cudaMemcpyAsync(&g_rotor_torque, d_torq_sum, sizeof(double),
+                                       cudaMemcpyDeviceToHost, 0));
+            CUDA_CHECK(cudaMemsetAsync(d_torq_sum, 0, sizeof(double), 0));
+            g_rotor_torq_win += g_rotor_torque;
+        }
+        if (g_wall_dbp)
+            launch_update_wall(g, 0);
+        else
+            launch_finalize_wall_p(g, 0);
         if (dump)
         {
             const char* fn[9] = {"F11","F12","F13","F21","F22","F23","F31","F32","F33"};
@@ -866,6 +1061,14 @@ struct Solver
             printf("[dumpstep] stage3 written\n");
         }
 
+        if (g_rotor_on)
+        {
+            // theta after this step: the rotated normals must match the
+            // positions that the next step's pass1 will see
+            rotor_advance((long long)itime);
+            sph_set_rotor_omega(g_rotor_apply_omega);
+            launch_rotor_v(g, Real(g_rotor_apply_theta), Real(g_rotor_apply_omega), Real(g_rotor_dtheta), 0);
+        }
         launch_update(g, 0);
         if (dump)
         {
@@ -908,7 +1111,7 @@ struct Solver
                 const size_t k = (size_t)(i - g.d.ntotal) * SPH_PIA_STRIDE;
                 op[i] = (double)(tmp[k] + tmp[k + 4] + tmp[k + 8]);
             }
-            else op[i] = 0.0;
+            else op[i] = pp[i];   // wall: contact-pressure diagnostic (Adami/legacy)
         }
     }
 
@@ -942,9 +1145,9 @@ struct Solver
         const double hsml = SPH_HSML, dt = SPH_DT;
         memcpy(h + 40, &hsml, 8); memcpy(h + 48, &dt, 8);
         const double grid[6] = { g.d.gx0, g.d.gy0, g.d.gz0,
-                                 g.d.gx0 + g.d.nx * SPH_CS,
-                                 g.d.gy0 + g.d.ny * SPH_CS,
-                                 g.d.gz0 + g.d.nz * SPH_CS };
+                                 g.d.gx0 + g.d.nx * g.d.cs,
+                                 g.d.gy0 + g.d.ny * g.d.cs,
+                                 g.d.gz0 + g.d.nz * g.d.cs };
         memcpy(h + 56, grid, 48);
 
         // Every write is checked: a short result file (full disk, dropped share)
@@ -2442,7 +2645,7 @@ static void fetch_own(Job<Real>& J, Rank<Real>& R, typename Job<Real>::OutBuf& O
             const size_t k = (size_t)(i - d.ntotal) * SPH_PIA_STRIDE;
             O.gp[g] = (double)(pia[k] + pia[k + 4] + pia[k + 8]);
         }
-        else                   O.gp[g] = 0.0;
+        else                   O.gp[g] = (double)hp[i];  // wall contact pressure
     }
 }
 
@@ -3133,6 +3336,7 @@ template <class Real>
 static void build_send_lists(Job<Real>& J, Rank<Real>& R)
 {
     CUDA_CHECK(cudaSetDevice(R.gpu));
+    apply_cavitation();
     const size_t sbytes = (std::max<size_t>(R.sendCap, 1) + 1) * sizeof(double);   // +1: P17 tail
     const size_t rbytes = std::max<size_t>(R.recvCap, 1) * sizeof(double);
     void* p = nullptr;
@@ -3213,6 +3417,7 @@ static void rank_main(Job<Real>* Jp, int r)
     CUDA_CHECK(cudaSetDevice(R.gpu));
     // Each device has its own copy of the __device__ clamp symbols.
     sph_apply_soldbox();
+    apply_cavitation();
 
     // exchange buffers and both halves of the lists, once
     build_send_lists(J, R);
@@ -3623,16 +3828,16 @@ static int run(const char* deck, int maxStep, int K, const std::vector<int>& gpu
                 if (v < mn[c]) mn[c] = v;
                 if (v > mx[c]) mx[c] = v;
             }
-        const double cs = SPH_CS, margin = cs + 0.02;
+        const double cs = h_cell_size(), margin = cs + g_grid_margin;
         const double gx0 = mn[0] - margin, gy0 = mn[1] - margin, gz0 = mn[2] - margin;
         const double gx1 = mx[0] + margin, gy1 = mx[1] + margin, gz1 = mx[2] + margin;
         const int nx = (int)floor((gx1 - gx0) / cs) + 1;
         const int ny = (int)floor((gy1 - gy0) / cs) + 1;
         const int nz = (int)floor((gz1 - gz0) / cs) + 1;
         J.grid[0] = gx0; J.grid[1] = gy0; J.grid[2] = gz0;
-        J.grid[3] = gx0 + nx * SPH_CS;
-        J.grid[4] = gy0 + ny * SPH_CS;
-        J.grid[5] = gz0 + nz * SPH_CS;
+        J.grid[3] = gx0 + nx * cs;
+        J.grid[4] = gy0 + ny * cs;
+        J.grid[5] = gz0 + nz * cs;
         // V2: this is the grid every rank bins into, so the cell visiting order
         // matches the single-GPU run bit for bit
         J.cellgrid.org[0] = gx0; J.cellgrid.org[1] = gy0; J.cellgrid.org[2] = gz0;
@@ -3762,6 +3967,7 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
 {
     Solver<Real> S;
     S.dump_step = (getenv("SPH_DUMPSTEP") != nullptr);
+    if (const char* e = getenv("SPH_DUMP_AT")) S.dump_at = atoll(e);
     S.dump_a    = (getenv("SPH_DUMPA") != nullptr);
 
     auto t0 = std::chrono::steady_clock::now();
@@ -3782,6 +3988,15 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
         itime0 = done;
         launch_copy_xf(S.g, 0);
         S.build_cells();
+        if (g_rotor_on)
+        {
+            // the checkpoint stores vecn at the restored rotation angle;
+            // rebuild the t = 0 reference normals for k_rotor_v (the first
+            // step's pass1 still uses the checkpoint's own vecn, which
+            // matches the restored positions)
+            launch_rotor_unrotate(S.g, Real(g_rotor_om * (double)done * SPH_DT), 0);
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
         if (getenv("SPH_LOADA"))
             fprintf(stderr, "[ckpt] SPH_LOADA ignored: A comes from the checkpoint\n");
         if (g_out_cadence > 0)
@@ -3795,6 +4010,10 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
     else
     {
         S.init_reference_state();
+        if (g_rotor_on)
+            CUDA_CHECK(cudaMemcpy(S.d_vecn0, S.g.vecn,
+                                  (size_t)S.g.d.num * 3 * sizeof(Real),
+                                  cudaMemcpyDeviceToDevice));
         CUDA_CHECK(cudaDeviceSynchronize());
         // C8: the fp32 solid kernels accumulate F - I, which is only the same tensor
         // as F when every A is a true inverse (a * = I).  A particle whose A fell
@@ -3812,6 +4031,14 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
             }
         }
         if (const char* pa = getenv("SPH_LOADA")) S.load_A_from_dump(pa);
+    }
+    if (g_cav_alpha)
+    {
+        // The alpha marker is seeded from the neighbour count of the *current*
+        // state; build_cells() has already run for both the fresh and the
+        // resumed path.
+        launch_cavity_seed(S.g, 0);
+        CUDA_CHECK(cudaDeviceSynchronize());
     }
     launch_build_solid_pack(S.g, 0);            // after SPH_LOADA / the checkpoint: the pack holds a copy of A
     if (sph_use_static_solid) S.build_solid_lists();   // A3, must follow GraCorrec + LOADA
@@ -3941,6 +4168,17 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
             int niac = 0;
             CUDA_CHECK(cudaMemcpy(&niac, S.d_niac, sizeof(int), cudaMemcpyDeviceToHost));
             printf("T= %lld\tpairs=%d\n", itime / 500, niac / 2);
+            if (g_rotor_on)
+            {
+                const double tq = g_rotor_torq_win / 500.0;
+                g_rotor_torq_win = 0.0;
+                if (g_rotor_free)
+                    printf("[rotor] omega=%.4f rad/s  mean torque=%.4f N.m  power=%.4f W\n",
+                           g_rotor_omega, tq, tq * g_rotor_omega);
+                else
+                    printf("[rotor] mean torque=%.4f N.m  power=%.4f W\n",
+                           tq, tq * g_rotor_om);
+            }
             if (steptime && itime > 0 && !profile)   // profile mode prints [profwin] instead
             {
                 printf("[steptime] step %lld\t%.3f ms/step\n", itime, 1000.0 * win_seconds / 500.0);
@@ -3961,12 +4199,38 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
             launch_cell_scatter(S.g, S.g.cellCur, 0);
         launch_cell_sort(S.g.cellStart, S.g.sorted, S.g.d.ncell, S.g.gid, 0);
             CUDA_CHECK(cudaEventRecord(ev[2], 0));
+            if (g_rotor_on)
+                CUDA_CHECK(cudaMemsetAsync(S.d_torq, 0, (size_t)S.g.d.num * sizeof(Real), 0));
+            if (g_wall_dbp && S.g.d.num > S.g.d.nall)
+                CUDA_CHECK(cudaMemsetAsync(S.g.drhodt + S.g.d.nall, 0,
+                                           (size_t)(S.g.d.num - S.g.d.nall) * sizeof(Real), 0));
+            if (S.g.d.num > S.g.d.nall)
+                CUDA_CHECK(cudaMemsetAsync(S.g.wallW + S.g.d.nall, 0,
+                                           (size_t)(S.g.d.num - S.g.d.nall) * sizeof(Real), 0));
             launch_pass1(S.g, 0);
+            if (g_rotor_on)
+            {
+                launch_torq_reduce(S.d_torq, S.g.d.num, S.d_torq_sum, 0);
+                CUDA_CHECK(cudaMemcpyAsync(&g_rotor_torque, S.d_torq_sum, sizeof(double),
+                                           cudaMemcpyDeviceToHost, 0));
+                CUDA_CHECK(cudaMemsetAsync(S.d_torq_sum, 0, sizeof(double), 0));
+                g_rotor_torq_win += g_rotor_torque;
+            }
+            if (g_wall_dbp)
+                launch_update_wall(S.g, 0);
+            else
+                launch_finalize_wall_p(S.g, 0);
             CUDA_CHECK(cudaEventRecord(ev[3], 0));
             launch_constitution(S.g, 0);
             CUDA_CHECK(cudaEventRecord(ev[4], 0));
             launch_pass2(S.g, 0);
             CUDA_CHECK(cudaEventRecord(ev[5], 0));
+            if (g_rotor_on)
+            {
+                rotor_advance((long long)itime);
+                sph_set_rotor_omega(g_rotor_apply_omega);
+                launch_rotor_v(S.g, Real(g_rotor_apply_theta), Real(g_rotor_apply_omega), Real(g_rotor_dtheta), 0);
+            }
             launch_update(S.g, 0);
             CUDA_CHECK(cudaEventRecord(ev[6], 0));
             CUDA_CHECK(cudaEventSynchronize(ev[6]));
@@ -3998,8 +4262,18 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
 
         if (g_out_cadence > 0 && itime % g_out_cadence == 0)
         {
-            S.fetch_state();
+            S.fetch_state();   // synchronous: pending async torque copies have landed
             if (!S.write_result(itime)) return 7;
+            if (g_rotor_on)
+            {
+                if (g_rotor_free)
+                    printf("[rotor] step %lld: omega=%.4f rad/s  torque=%.4f N.m  power=%.4f W\n",
+                           itime, g_rotor_omega, g_rotor_torque,
+                           g_rotor_torque * g_rotor_omega);
+                else
+                    printf("[rotor] step %lld: torque=%.4f N.m  power=%.4f W\n",
+                           itime, g_rotor_torque, g_rotor_torque * g_rotor_om);
+            }
         }
     }
 
@@ -4035,6 +4309,23 @@ static void usage()
            "       SPH_CKPT (write), SPH_CKPT_IN (resume), SPH_CKPT_EVERY (steps,\n"
            "       0 = at the end), SPH_STEP0 (absolute step number of a fresh run),\n"
            "       SPH_SORTEDTHREADS=0/1 (single-GPU fluid-kernel thread order)\n"
+           "       SPH_ROTOR=\"cx,cy,cz,ax,ay,az,omega\" + SPH_ROTOR_TAG=<itype> (default -3):\n"
+           "         prescribed rigid rotation of the tagged wall particles, single-GPU;\n"
+           "         the wall mirror term uses the wall velocity and the fluid torque on\n"
+           "         the rotor is printed every step window and result frame.\n"
+           "       SPH_ROTOR_FREE=1: rigid-body integration instead of the prescribed\n"
+           "         speed (omega = initial speed, 0 = start from rest; SPH_ROTOR_FRICTION\n"
+           "         = bearing friction N*m per rad/s; SPH_ROTOR_INERTIA overrides the\n"
+           "         deck-derived moment of inertia).  Free mode has no checkpoint.\n"
+           "       SPH_NU=<m^2/s>: physical laminar viscosity, Shao & Lo Laplacian form,\n"
+           "         added on top of the artificial viscosity (0 or unset = off)\n"
+           "       SPH_ETA=<int>,<surf>: override the artificial pair viscosity\n"
+           "         (default 2e-05,1e-03 m^2/s).  Micro-scale decks need SPH_ETA=0,0\n"
+           "         so that SPH_NU alone sets the viscosity; the defaults are a\n"
+           "         numerical viscosity 20x-1000x the nu of water\n"
+           "       SPH_GRID_MARGIN=<m>: neighbour-grid margin beyond the deck bbox,\n"
+           "         on top of one cell (default 0.02).  Micro-scale decks need a\n"
+           "         margin of the same order as the model, e.g. 0.002\n"
            "       SPH_RANKS=K / SPH_RANKS=auto, SPH_RANKS_GPUS=0,1,... (multi-GPU)\n"
            "  a resume needs the same deck, precision and solver switches as the run that wrote\n"
            "  the checkpoint; the checkpoint supplies x, vx, rho, SurF, A, vecn (+ u, xc, rhoc in\n"
@@ -4149,6 +4440,98 @@ int main(int argc, char** argv)
     }
 
     CUDA_CHECK(cudaSetDevice(0));
+
+    // Optional cavitation / p_vap platform, see sph.h.  SPH_P_VAP is a gauge
+    // pressure in Pa (<= 0); when SPH_RHO_MIN is not given it is derived from
+    // p_vap so the EOS plateau and the density floor agree.
+    if (const char* e = getenv("SPH_P_VAP"))
+    {
+        g_p_vap = atof(e);
+        if (g_p_vap > 0.0)
+        {
+            fprintf(stderr, "SPH_P_VAP must be <= 0 Pa gauge (got %s)\n", e);
+            return 2;
+        }
+        if (getenv("SPH_RHO_MIN") == nullptr)
+        {
+            g_rho_min = 1000.0 + g_p_vap / (SPH_C0 * SPH_C0);
+            printf("[cav] p_vap=%.1f Pa gauge -> rho_min=%.3f kg/m3 (p_abs=%.2f kPa)\n",
+                   g_p_vap, g_rho_min, (g_p_vap + 101325.0) / 1000.0);
+        }
+    }
+    if (const char* e = getenv("SPH_RHO_MIN"))
+    {
+        g_rho_min = atof(e);
+        if (g_rho_min < 100.0 || g_rho_min > 2000.0)
+        {
+            fprintf(stderr, "SPH_RHO_MIN must be in [100,2000] kg/m3 (got %s)\n", e);
+            return 2;
+        }
+    }
+    if (const char* e = getenv("SPH_CAV_BC"))
+    {
+        g_cav_bc = atoi(e) ? 1 : 0;
+        printf("[cav] p_vap cavity boundary on pump zone (R<0.14, |y-0.20|<0.08): %s\n",
+               g_cav_bc ? "ON" : "off");
+    }
+    if (const char* e = getenv("SPH_CAV_ALPHA"))
+    {
+        g_cav_alpha = atoi(e) ? 1 : 0;
+        printf("[cav] alpha cavity marker (geometric seed R<%.3f m, |y-0.20|<0.08): %s\n",
+               g_cav_seed_r, g_cav_alpha ? "ON" : "off");
+    }
+    if (const char* e = getenv("SPH_CAV_SEED_R"))
+    {
+        g_cav_seed_r = atof(e);
+        if (g_cav_seed_r <= 0.0 || g_cav_seed_r > 0.5)
+        {
+            fprintf(stderr, "SPH_CAV_SEED_R must be in (0,0.5] m (got %s)\n", e);
+            return 2;
+        }
+        printf("[cav] alpha seed radius R<%.3f m\n", g_cav_seed_r);
+    }
+    if (const char* e = getenv("SPH_CAV_TAU"))
+    {
+        g_cav_tau = atof(e);
+        if (g_cav_tau <= 0.0)
+        {
+            fprintf(stderr, "SPH_CAV_TAU must be > 0 s (got %s)\n", e);
+            return 2;
+        }
+        printf("[cav] alpha relaxation tau=%.3g s\n", g_cav_tau);
+    }
+    if (const char* e = getenv("SPH_H_CAP"))
+    {
+        g_h_cap = atof(e);
+        if (g_h_cap < 1.0 || g_h_cap > 3.0)
+        {
+            fprintf(stderr, "SPH_H_CAP must be in [1,3] (got %s)\n", e);
+            return 2;
+        }
+        printf("[h] variable-h cap=%.2f, grid cell=%.4f m\n", g_h_cap, h_cell_size());
+    }
+    if (const char* e = getenv("SPH_RHO_CAV"))
+    {
+        g_rho_cav = atof(e);
+        if (g_rho_cav < 1.0 || g_rho_cav > 2000.0)
+        {
+            fprintf(stderr, "SPH_RHO_CAV must be in [1,2000] kg/m3 (got %s)\n", e);
+            return 2;
+        }
+        printf("[cav] rho_cav=%.1f kg/m3 (volume ratio %.1fx)\n", g_rho_cav, 1000.0 / g_rho_cav);
+    }
+    else
+    {
+        g_rho_cav = g_rho_min;   // default: the old 4.5 % (p_vap) closure
+    }
+    if (g_rho_cav < g_rho_min)
+    {
+        // The continuity floor must not push the seeded cavity parcel back up.
+        printf("[cav] rho_min %.1f -> %.1f (must be <= rho_cav)\n", g_rho_min, g_rho_cav);
+        g_rho_min = g_rho_cav;
+    }
+    apply_cavitation();
+
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
 
@@ -4171,6 +4554,144 @@ int main(int argc, char** argv)
         sph_set_soldbox(bon, bz, by0, by1);
         if (bon) printf("[soldbox] solid wall clamp on: z<=%.3f | y<=%.3f | y>=%.3f\n", bz, by0, by1);
         else     printf("[soldbox] solid wall clamp OFF\n");
+    }
+
+    if (const char* gm = getenv("SPH_GRID_MARGIN"))
+    {
+        const double v = atof(gm);
+        if (v < 0.0)
+        {
+            fprintf(stderr, "SPH_GRID_MARGIN must be >= 0 (got %s)\n", gm);
+            return 2;
+        }
+        g_grid_margin = v;
+        printf("[grid] margin %.4g m beyond one cell (default 0.02)\n", v);
+    }
+
+    {
+        // Prescribed rotor (single-GPU path): every step the particles whose
+        // itype equals the tag get v = omega * (axis x (x - center)) right
+        // before the position update, and pass1_fluid accumulates the fluid's
+        // equal-and-opposite force on them as a torque about the axis.
+        const char* re = getenv("SPH_ROTOR");
+        if (re != nullptr)
+        {
+            double c[3], a[3], om;
+            if (sscanf(re, "%lf,%lf,%lf,%lf,%lf,%lf,%lf",
+                       &c[0], &c[1], &c[2], &a[0], &a[1], &a[2], &om) != 7)
+            {
+                fprintf(stderr, "SPH_ROTOR expects \"cx,cy,cz,ax,ay,az,omega\"\n");
+                return 2;
+            }
+            const double an = sqrt(a[0] * a[0] + a[1] * a[1] + a[2] * a[2]);
+            if (an <= 0.0) { fprintf(stderr, "SPH_ROTOR: zero-length axis\n"); return 2; }
+            g_rotor_on = 1;
+            g_rotor_cx = c[0]; g_rotor_cy = c[1]; g_rotor_cz = c[2];
+            g_rotor_ax = a[0] / an; g_rotor_ay = a[1] / an; g_rotor_az = a[2] / an;
+            g_rotor_om = om;
+            if (getenv("SPH_RANKS"))
+            {
+                fprintf(stderr, "SPH_ROTOR is single-GPU only: wall ghosts would keep "
+                                "stale velocities on a decomposed run (unset SPH_RANKS)\n");
+                return 2;
+            }
+            // Checkpoint/resume works with a rotor: vecn is part of the state,
+            // and the resume path un-rotates the restored normals back into
+            // the t = 0 reference buffer before the first step.
+        }
+        if (const char* t = getenv("SPH_ROTOR_TAG")) g_rotor_tag = atof(t);
+        if (const char* nu = getenv("SPH_NU"))
+        {
+            const double v = atof(nu);
+            if (v < 0.0)
+            {
+                fprintf(stderr, "SPH_NU must be >= 0\n");
+                return 2;
+            }
+            sph_set_nu(v);
+            printf("[visc] physical nu = %.3e m^2/s (added to the artificial term)\n", v);
+        }
+        if (const char* et = getenv("SPH_ETA"))
+        {
+            double e_int = 0.0, e_surf = 0.0;
+            char tail = 0;
+            if (sscanf(et, "%lf,%lf%c", &e_int, &e_surf, &tail) != 2
+                || e_int < 0.0 || e_surf < 0.0)
+            {
+                fprintf(stderr, "SPH_ETA expects \"interior,surface\" in m^2/s "
+                                "(both >= 0), e.g. SPH_ETA=0,0\n");
+                return 2;
+            }
+            sph_set_eta(e_int, e_surf);
+            printf("[visc] artificial eta = %.3e (bulk) / %.3e (surface, wall) m^2/s "
+                   "-- reference values are 2e-05 / 1e-03\n", e_int, e_surf);
+        }
+        if (const char* wbc = getenv("SPH_WALL_BC"))
+        {
+            if (strcmp(wbc, "dbp") == 0)          { g_wall_dbp = 1; g_wall_adami = 0; }
+            else if (strcmp(wbc, "adami") == 0)   { g_wall_dbp = 0; g_wall_adami = 1; }
+            else if (strcmp(wbc, "legacy") == 0)  { g_wall_dbp = 0; g_wall_adami = 0; }
+            else
+            {
+                fprintf(stderr, "SPH_WALL_BC expects \"legacy\", \"dbp\" or \"adami\"\n");
+                return 2;
+            }
+            if ((g_wall_dbp || g_wall_adami) && getenv("SPH_RANKS"))
+            {
+                fprintf(stderr, "SPH_WALL_BC=%s is single-GPU only: the wall state is "
+                                "read from owned particles and ghost walls are read-only "
+                                "(unset SPH_RANKS)\n", wbc);
+                return 2;
+            }
+            if (g_wall_dbp && (getenv("SPH_CKPT") || getenv("SPH_CKPT_IN")))
+            {
+                fprintf(stderr, "SPH_WALL_BC=dbp does not support checkpoints yet "
+                                "(the wall rho state is not in the container)\n");
+                return 2;
+            }
+            sph_set_wall_dbp(g_wall_dbp);
+            sph_set_wall_adami(g_wall_adami);
+            printf("[wall] BC = %s\n",
+                   g_wall_dbp ? "dynamic boundary particles (DBP)"
+                              : (g_wall_adami ? "Adami 2012 ghost (p_g, v_g=2v_w-v_i, a_w)"
+                                              : "legacy mirror"));
+        }
+        else
+        {
+            sph_set_wall_dbp(0);
+            sph_set_wall_adami(0);
+        }
+        if (const char* f = getenv("SPH_ROTOR_FREE")) g_rotor_free = (atoi(f) != 0);
+        if (const char* m = getenv("SPH_ROTOR_FRICTION")) g_rotor_mu = atof(m);
+        if (const char* i2 = getenv("SPH_ROTOR_INERTIA")) g_rotor_I = atof(i2);
+        if (g_rotor_free)
+        {
+            // SPH_ROTOR's omega field is the *initial* speed (0 = start from
+            // rest); the angle starts at zero.  The moment of inertia comes
+            // from the deck unless SPH_ROTOR_INERTIA overrides it.
+            g_rotor_omega = g_rotor_om;
+            g_rotor_theta = 0.0;
+            if (g_ckpt_wanted)
+            {
+                fprintf(stderr, "SPH_ROTOR_FREE does not support checkpoints "
+                                "(unset SPH_CKPT / SPH_CKPT_IN)\n");
+                return 2;
+            }
+        }
+        if (g_rotor_on)
+        {
+            sph_set_rotor(1, g_rotor_cx, g_rotor_cy, g_rotor_cz,
+                          g_rotor_ax, g_rotor_ay, g_rotor_az, g_rotor_om, g_rotor_tag);
+            printf("[rotor] on: center=(%.4f, %.4f, %.4f) axis=(%.4f, %.4f, %.4f) "
+                   "omega=%.4f rad/s tag=%g%s\n",
+                   g_rotor_cx, g_rotor_cy, g_rotor_cz,
+                   g_rotor_ax, g_rotor_ay, g_rotor_az, g_rotor_om, g_rotor_tag,
+                   g_rotor_free ? "  (FREE: rigid-body integration)" : "");
+            if (g_rotor_free)
+                printf("[rotor] free: mu=%.6f N.m.s/rad  inertia=%s\n",
+                       g_rotor_mu,
+                       g_rotor_I > 0.0 ? "(SPH_ROTOR_INERTIA)" : "(from deck)");
+        }
     }
 
     const bool want_f32 = (prec == PREC_FP32);

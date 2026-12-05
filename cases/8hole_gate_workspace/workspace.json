@@ -1,0 +1,11 @@
+{
+    "default_simulation": "baseline",
+    "format": "sph-workspace",
+    "name": "8hole_gate",
+    "simulations": [
+        "baseline",
+        "rigid_gates",
+        "one-gate"
+    ],
+    "version": 1
+}

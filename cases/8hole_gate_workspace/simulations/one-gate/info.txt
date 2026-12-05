@@ -1,0 +1,4 @@
+input.sphbin: version=1 num=3577828 ntotal=2194500 solnum=0 nfields=14 step=0 hsml=0.01 dt=1e-05
+  grid: [-0.08, -0.08, -0.08, 3.65, 3.39, 1.05]
+  records=50089592 (expect 50089592) OK
+  itype counts: 2194500 0 1383328

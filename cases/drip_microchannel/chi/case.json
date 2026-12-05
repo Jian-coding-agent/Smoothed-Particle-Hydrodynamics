@@ -1,0 +1,11 @@
+{
+  "spacing": 0.0001,
+  "domain": { "min": [-0.014, 0.010, 0.002], "max": [0.016, 0.013, 0.004] },
+  "parts": [
+    {
+      "name": "chi",
+      "role": "rigid",
+      "geom": { "type": "stl", "file": "chi.stl", "scale": 0.001 }
+    }
+  ]
+}

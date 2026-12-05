@@ -1,0 +1,153 @@
+{
+  "spacing": 0.01,
+  "domain": {
+    "min": [
+      0.0,
+      0.0,
+      -0.22
+    ],
+    "max": [
+      3.06,
+      0.3,
+      0.56
+    ]
+  },
+  "parts": [
+    {
+      "name": "bed",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.0,
+            0.0,
+            -0.02,
+            2.06,
+            0.3,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "basin_floor",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            2.05,
+            0.0,
+            -0.22,
+            3.06,
+            0.3,
+            -0.2
+          ]
+        ]
+      }
+    },
+    {
+      "name": "drop_face",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            2.05,
+            0.0,
+            -0.2,
+            2.07,
+            0.3,
+            -0.01
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_y0",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.0,
+            0.0,
+            -0.22,
+            3.06,
+            0.01,
+            0.3
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_y1",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.0,
+            0.29,
+            -0.22,
+            3.06,
+            0.3,
+            0.3
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_x0",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.0,
+            0.0,
+            -0.22,
+            0.01,
+            0.3,
+            0.3
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_x1",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            3.0500000000000003,
+            0.0,
+            -0.22,
+            3.06,
+            0.3,
+            0.3
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.02,
+            0.02,
+            0.01,
+            1.21,
+            0.28,
+            0.25
+          ]
+        ]
+      }
+    }
+  ]
+}

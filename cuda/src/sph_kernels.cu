@@ -56,6 +56,63 @@ __device__ double sph_soldbox_y0 = 0.00;
 __device__ double sph_soldbox_y1 = 3.31;
 __device__ int    sph_soldbox_on = 1;
 
+// Prescribed rotor (single-GPU path), see sph_set_rotor() below and sph.h.
+// Kept in double so the fp32 and fp64 builds rotate with the same parameters.
+// Every step k_rotor_v sets v = omega * (axis x (x - center)) for the particles
+// whose itype equals the rotor tag, and the pass1_fluid wall branch accumulates
+// the equal-and-opposite fluid force on those particles into the torque scratch
+// (torque about the axis, per particle, in N*m).
+__device__ int    sph_rotor_on = 0;
+__device__ double sph_rotor_cx = 0.0, sph_rotor_cy = 0.0, sph_rotor_cz = 0.0;
+__device__ double sph_rotor_ax = 0.0, sph_rotor_ay = 0.0, sph_rotor_az = 1.0;
+__device__ double sph_rotor_om = 0.0;
+__device__ double sph_rotor_tag = -3.0;
+// Physical (laminar) kinematic viscosity nu in m^2/s; 0 disables the term.
+// Added *on top of* the artificial eta term in k_pass1_fluid / _body, in the
+// same Shao & Lo (2003) Laplacian form (see the av accumulations there).
+__device__ double sph_nu = 0.0;
+// Artificial (Monaghan) pair viscosity, i.e. the two constants 1.cpp selects
+// from |SurFD|: 2e-5 in a full neighbourhood, 1e-3 at a surface or wall.  They
+// are a *numerical* viscosity calibrated for the 1 cm / 1 m dam-break and gate
+// cases; at a 0.1 mm particle spacing they are 20x (bulk) to 1000x (wall) the
+// kinematic viscosity of water, which swamps any micro-channel flow.  These
+// globals can be overridden with SPH_ETA (see sph_set_eta) so that a
+// micro-scale run is governed by the physical SPH_NU instead.  Defaults keep
+// the reference values, so the shipped behaviour is unchanged.
+__device__ double sph_eta_int  = 2e-5;
+__device__ double sph_eta_surf = 1e-3;
+// Dynamic boundary particles (Crespo, Gomez-Gesteira & Dalrymple 2007).
+// 0 = legacy zero-order mirror wall (bit-identical to the shipped solver);
+// 1 = rigid walls are real SPH particles with their own rho/p and a continuity
+//     update, and the fluid-wall Riemann state uses that wall state.
+__device__ int sph_wall_dbp = 0;
+// Adami et al. (2012) generalized wall ghost state: per-fluid-particle ghost
+// pressure p_g = p_i + rho_i (g - a_w).(r_i-r_g) and ghost velocity
+// v_g = 2 v_w - v_i.  No wall density state; this is the thin-wall alternative
+// to DBP.  Mutually exclusive with sph_wall_dbp.
+__device__ int sph_wall_adami = 0;
+// Cavitation / p_vap platform (optional; default reproduces the shipped
+// p>=0 free-surface clamp and the rho>=960 floor exactly).  p_vap is a gauge
+// pressure: -99 kPa is a 2.3 kPa absolute vapor cavity, i.e. the textbook
+// cavitation plateau p = max(p_vap, c0^2 (rho-rho0)).
+__device__ double sph_p_vap = 0.0;
+__device__ double sph_rho_min = 960.0;
+__device__ double sph_rho_cav = 960.0;
+// 1 = p_vap cavity boundary on the pump-zone free surface (EoSB boundary half)
+__device__ int sph_cav_bc = 0;
+// 1 = alpha cavity marker seeded from a geometric radius around the eye
+__device__ int sph_cav_alpha = 0;
+__device__ double sph_cav_seed_r = 0.045;
+// Dynamic alpha relaxation time: alpha -> alpha_eq on this time scale.
+__device__ double sph_cav_tau = 2e-4;
+// Variable-h cap: h_i/h0 in [1/cap, cap]; the grid cell is 3*h0*cap.
+__device__ double sph_h_cap = 1.5;
+__device__ void*  sph_torq_ptr = nullptr;
+// Copy of the rotor particles' surface normals at t = 0 (vecn is computed
+// once at init from the initial geometry; a rotating wall needs its normal
+// rotated with it -- k_rotor_v rebuilds vecn = R(theta) * vecn0 each step).
+__device__ void*  sph_rotor_vecn0 = nullptr;
+
 // A4 pre-filter: is candidate q certainly outside 3*hsml?  Compiled only for
 // Real = double -- for Real = float the exact test below is already fp32, so a
 // float pre-filter would just add three loads and six operations per candidate
@@ -95,7 +152,8 @@ template <class Real, class F>
 __device__ __forceinline__ void sph_neigh(const SphPtrsT<Real>& s, int p,
                                           Real xp0, Real xp1, Real xp2, F&& body)
 {
-    const Real r2max = (Real(3.0) * Real(SPH_HSML)) * (Real(3.0) * Real(SPH_HSML));
+    const Real hp = s.h[p];
+    const Real r2max = (Real(3.0) * hp) * (Real(3.0) * hp);
     const float lim2 = (float)r2max * 1.0001f;
     const float f0p = (float)xp0, f1p = (float)xp1, f2p = (float)xp2;
     const int c = sph_cell(s, xp0, xp1, xp2);
@@ -448,7 +506,8 @@ template <class Real, class F>
 __device__ __forceinline__ void sph_neigh2(const SphPtrsT<Real>& s, int p,
                                            Real xp0, Real xp1, Real xp2, F&& body)
 {
-    const Real r2max = (Real(3.0) * Real(SPH_HSML)) * (Real(3.0) * Real(SPH_HSML));
+    const Real hp = s.h[p];
+    const Real r2max = (Real(3.0) * hp) * (Real(3.0) * hp);
     const float lim2 = (float)r2max * 1.0001f;      // A4 pre-filter, see sph_neigh
     const float f0p = (float)xp0, f1p = (float)xp1, f2p = (float)xp2;
     const int c = sph_cell(s, xp0, xp1, xp2);
@@ -509,7 +568,91 @@ __device__ __forceinline__ void sph_neigh2(const SphPtrsT<Real>& s, int p,
     }
 }
 // ---------------------------------------------------------------------------
-// step 2.0 : SurFD := SurF ; p := c0^2 (rho-1000) clamped at 0
+// Adami 2012 wall acceleration at a boundary particle q:
+//     a_w = omega x (omega x r) = omega^2 ((axis.r) axis - r)
+// (prescribed rotor; constant omega, so no angular-acceleration term).  A
+// static wall or a constant-velocity piston returns zero.  The free-rotor mode
+// uses the initial SPH_ROTOR omega here, so Adami + SPH_ROTOR_FREE is not
+// supported (the pump/turbine use prescribed rotors).
+// ---------------------------------------------------------------------------
+template <class Real>
+__device__ __forceinline__ void sph_wall_accel(const SphPtrsT<Real>& s, int q,
+                                               Real& a0, Real& a1, Real& a2)
+{
+    a0 = Real(0.0); a1 = Real(0.0); a2 = Real(0.0);
+    if (sph_rotor_on == 0) return;
+    if (s.itype[q] != Real(sph_rotor_tag)) return;
+    const Real rx = s.x[q]         - Real(sph_rotor_cx);
+    const Real ry = s.x[N + q]     - Real(sph_rotor_cy);
+    const Real rz = s.x[2 * N + q] - Real(sph_rotor_cz);
+    const Real ax = Real(sph_rotor_ax), ay = Real(sph_rotor_ay), az = Real(sph_rotor_az);
+    const Real om = Real(sph_rotor_om);
+    const Real ad = ax * rx + ay * ry + az * rz;
+    a0 = om * om * (ax * ad - rx);
+    a1 = om * om * (ay * ad - ry);
+    a2 = om * om * (az * ad - rz);
+}
+
+// ---------------------------------------------------------------------------
+// Cavitation / p_vap platform.
+//
+// The shipped solver clamps fluid pressure at p = 0 for rho < rho0.  That is
+// the textbook no-tension *free-surface* closure: p = 0 gauge is 1 atm, which
+// is right for a surface open to the atmosphere but wrong for a confined
+// suction line, where the pressure must be allowed to fall below atmospheric.
+//
+// SPH_P_VAP = p_vap (Pa gauge, <= 0) replaces the hard 0 with the cavitation
+// plateau p = max(p_vap, c0^2 (rho-rho0)); SPH_RHO_MIN is the matching density
+// floor (rho0 + p_vap/c0^2).  With p_vap = 0 both helpers reduce exactly to the
+// old expressions, so the default behaviour is unchanged.
+// ---------------------------------------------------------------------------
+template <class Real>
+__device__ __forceinline__ Real sph_pressure_eos(Real rho, Real C0)
+{
+    Real p = C0 * C0 * (rho - Real(1000.0));
+    const Real pmin = Real(sph_p_vap);
+    if (p < pmin) p = pmin;
+    return p;
+}
+
+// A wall ghost must not carry tension either: at a dry wall / free surface the
+// hydrostatic (and rotating-wall) extrapolation can give p_g < 0, which makes
+// the Riemann pressure PM negative and lets the wall *pull* the fluid.  The
+// limit is only active in cavitation mode (p_vap < 0) so the shipped runs stay
+// bit-identical.
+template <class Real>
+__device__ __forceinline__ void sph_limit_wall_ghost(Real& PR, Real& rhoR)
+{
+    if (sph_p_vap >= 0.0) return;
+    const Real pmin = Real(sph_p_vap);
+    if (PR < pmin) PR = pmin;
+    const Real rmin = Real(sph_rho_min);
+    if (rhoR < rmin) rhoR = rmin;
+}
+
+// ---------------------------------------------------------------------------
+// Seed the numerical alpha cavity marker.  Every fluid particle inside the
+// geometric seed radius around the eye (R < sph_cav_seed_r; 0.045 = eye,
+// 0.105 = casing) is marked alpha = 1 and assigned the numerical cavitation
+// density rho_cav, so its volume really grows.  No neighbour-count filter:
+// the whole eye/casing is the cavity, not just the spray orphans.
+// ---------------------------------------------------------------------------
+template <class Real>
+__global__ void k_cavity_seed(SphPtrsT<Real> s)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.d.ntotal) return;
+    const Real x = s.x[i], y = s.x[N + i], z = s.x[2 * N + i];
+    const Real dx = x - Real(0.02), dy = y - Real(0.20), dz = z + Real(0.36);
+    const Real r = Real(sph_cav_seed_r);
+    const bool zone = (dx * dx + dz * dz < r * r) && (fabs(dy) < Real(0.08));
+    s.alpha[i] = zone ? Real(1.0) : Real(0.0);
+    if (zone)
+        s.rho[i] = Real(sph_rho_cav);
+}
+
+// ---------------------------------------------------------------------------
+// step 2.0 : SurFD := SurF ; p := c0^2 (rho-1000) clamped at p_vap (0 = legacy)
 // ---------------------------------------------------------------------------
 template <class Real>
 __global__ void k_prepare(SphPtrsT<Real> s)
@@ -518,10 +661,102 @@ __global__ void k_prepare(SphPtrsT<Real> s)
     if (i >= s.d.num) return;
     const Real C0 = Real(SPH_C0);
     s.SurFD[i] = s.SurF[i];
-    Real pi_ = C0 * C0 * (s.rho[i] - Real(1000.0));
-    if (s.rho[i] < Real(1000.0)) pi_ = Real(0.0);
-    s.p[i] = pi_;
+    s.p[i] = sph_pressure_eos<Real>(s.rho[i], C0);
+    // Alpha cavity marker: blend a seeded cavity particle toward p_vap.  The
+    // marker is 0 in the bulk and at the open tank surface, so the blend is a
+    // no-op there.
+    if (sph_cav_alpha != 0 && sph_p_vap < 0.0 && s.alpha[i] > Real(0.0))
+    {
+        const Real a = s.alpha[i];
+        s.p[i] = (Real(1.0) - a) * s.p[i] + a * Real(sph_p_vap);
+    }
+    // EoSB boundary half: the eye cavity interface sits at p_vap, not at
+    // 0 gauge.  The zone is the eye only (R < 0.045): the casing/volute keep
+    // their own pressure, and the open tank surfaces stay at p = 0.  SurFD is
+    // the previous step's surface field; at t = 0 it is zero for every
+    // particle, so the first prepare stays at the EOS value.
+    if (sph_cav_bc != 0 && i < s.d.ntotal && sph_p_vap < 0.0
+        && s.SurFD[i] != Real(0.0) && fabs(s.SurFD[i]) < Real(2.5))
+    {
+        const Real dx = s.x[i] - Real(0.02);
+        const Real dy = s.x[N + i] - Real(0.20);
+        const Real dz = s.x[2 * N + i] + Real(0.36);
+        if (dx * dx + dz * dz < Real(0.002025) && fabs(dy) < Real(0.08))
+            s.p[i] = Real(sph_p_vap);
+    }
     s.irho[i] = Real(1.0) / s.rho[i];
+
+    // Variable smoothing length: h_i = h0 * (rho0/rho_i)^(1/3), clamped to
+    // [h0/cap, h0*cap].  The grid cell is 3*h0*cap, so the 27-cell walk is
+    // conservative for every particle.  Solids and walls keep h0.
+    if (i < s.d.ntotal)
+    {
+        const Real ratio = Real(1000.0) / s.rho[i];
+        Real hh = Real(SPH_HSML) * pow(ratio, Real(1.0 / 3.0));
+        const Real hmax = Real(SPH_HSML) * Real(sph_h_cap);
+        const Real hmin = Real(SPH_HSML) / Real(sph_h_cap);
+        if (hh > hmax) hh = hmax;
+        if (hh < hmin) hh = hmin;
+        s.h[i] = hh;
+    }
+    else
+    {
+        s.h[i] = Real(SPH_HSML);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// DBP: advance the rigid-wall density from the continuity equation accumulated
+// by pass1_fluid.  p and irho are re-derived here too so the result writer and
+// the next step's k_prepare see a consistent state.  The wall is clamped at
+// rho0: a boundary particle should not carry tension (negative pressure).
+// ---------------------------------------------------------------------------
+template <class Real>
+__global__ void k_update_wall(SphPtrsT<Real> s)
+{
+    const int i = s.d.nall + blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.d.num) return;
+    if (s.itype[i] > Real(0.0) || s.itype[i] < Real(-10.0)) return;  // walls only
+    const Real C0 = Real(SPH_C0);
+    // Explicit DBP density update.  The 0.5 relaxation and the 2% cap are
+    // numerical safeguards for the one-sided wall continuity: at 5 mm
+    // resolution the thin impeller vanes/caps otherwise feed the wall
+    // pressure back into the fluid faster than the explicit step can follow.
+    // 2% compression is p = 46 kPa at c0=48 m/s, above the pump's 20-30 kPa.
+    Real r = s.rho[i] + Real(0.5) * Real(SPH_DT) * s.drhodt[i];
+    const Real r0 = s.rho0[i];
+    const Real rmax = r0 * Real(1.02);
+    if (r > rmax) r = rmax;
+    if (r < r0) r = r0;
+    s.rho[i] = r;
+    Real pr = C0 * C0 * (r - r0);
+    if (pr < Real(0.0)) pr = Real(0.0);
+    s.p[i] = pr;
+    s.irho[i] = Real(1.0) / r;
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostic: turn the pass1 fluid-wall pressure sum into the mean contact
+// pressure p[q] for the result writer.  Adami/legacy only; DBP keeps its own
+// wall pressure.  The next k_prepare resets p[q] to zero (wall rho == rho0).
+// ---------------------------------------------------------------------------
+template <class Real>
+__global__ void k_finalize_wall_p(SphPtrsT<Real> s)
+{
+    const int i = s.d.nall + blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.d.num) return;
+    if (s.itype[i] > Real(0.0) || s.itype[i] < Real(-10.0)) return;
+    const Real w = s.wallW[i];
+    if (w != Real(0.0))
+    {
+        Real pr = s.p[i] / w;
+        if (pr < Real(0.0)) pr = Real(0.0);
+        s.p[i] = pr;
+    }
+    else
+    {
+        s.p[i] = Real(0.0);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -537,8 +772,16 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
     if (p >= s.d.ntotal) return;
 
     const Real C0   = Real(SPH_C0);
-    const Real HS   = Real(SPH_HSML);
     const Real GRAV = Real(9.8);
+    const bool rotor = (sph_rotor_on != 0);
+    const bool dbp = (sph_wall_dbp != 0);
+    const bool adami = (sph_wall_adami != 0);
+
+    // variable-h coefficients of the *fluid* particle i
+    const Real hp    = s.h[p];
+    const Real invh  = Real(1.0) / (Real(1.5) * hp);
+    const Real wcoe  = Real(21.0) / (Real(256.0) * Real(SPH_PI_) * hp * hp * hp);
+    const Real eps2  = Real(0.01) * hp * hp;
 
     const Real xp0 = s.x[p], xp1 = s.x[p + N], xp2 = s.x[p + 2 * N];
     const Real vi0 = s.vx[p], vi1 = s.vx[N + p], vi2 = s.vx[2 * N + p];
@@ -557,10 +800,13 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
 
         const Real dr = sqrt(r2 + Real(0.0000000000001));   // 1e-13, as in 1.cpp
         const Real pinv = Real(1.0) / dr;
-        const Real qk = dr * sph_inv_h<Real>();
+        const Real qk = dr * invh;
         const Real e0 = -d0 * pinv, e1 = -d1 * pinv, e2 = -d2 * pinv;
 
         const Real mq = s.mass[q], rhoq = s.rho[q], irhoq = s.irho[q], pq = s.p[q];
+        // Ghost velocity seen by the viscous term.  Legacy/DBP: the wall itself;
+        // Adami: 2 v_w - v_i (set in the branch below).
+        Real vg0 = s.vx[q], vg1 = s.vx[N + q], vg2 = s.vx[2 * N + q];
 
         // 1.cpp:
         //     if(fabs(SurFD[i])<2.5){eta = 0.001;}else{eta = 0.00002;}
@@ -573,14 +819,17 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
         // D1: "index" is the deck index, which sph_pair_hi restores when the
         // local array also holds ghosts (local index is the deck index otherwise).
         const Real sfd_j = s.SurFD[sph_pair_hi(s, p, q)];
-        const Real eta = (fabs(sfd_j) < Real(2.5)) ? Real(0.001) : Real(0.00002);
+        const Real eta = (fabs(sfd_j) < Real(2.5)) ? Real(sph_eta_surf) : Real(sph_eta_int);
 
-        const Real wc = sph_wq<Real>(qk);
+        const Real tt = Real(2.0) - qk;
+        const Real wc = (qk <= Real(2.0))
+                      ? wcoe * (Real(1.0) + Real(2.0) * qk) * tt * tt * tt * tt
+                      : Real(0.0);
         const Real w0 = wc * (d0 * pinv);
         const Real w1 = wc * (d1 * pinv);
         const Real w2 = wc * (d2 * pinv);
         const Real S  = w0 * d0 + w1 * d1 + w2 * d2;
-        const Real invfac = irhoq / (dr * dr + Real(0.01) * HS * HS);
+        const Real invfac = irhoq / (dr * dr + eps2);
 
         Real UL, UR, PL, PR, rhoL, rhoR;
 
@@ -592,14 +841,63 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
             UL = vi0 * e0 + vi1 * e1 + vi2 * e2;
             UR = s.vx[q] * e0 + s.vx[N + q] * e1 + s.vx[2 * N + q] * e2;
         }
+        else if (adami && s.itype[q] >= Real(-10.0))
+        {
+            // ---------------- Adami 2012 generalized wall ghost ---------------
+            // p_g = p_i + rho_i (g - a_w).(r_i-r_g); v_g = 2 v_w - v_i.
+            // The ghost state enters the same Riemann problem; the viscous term
+            // below then sees the full 2(v_i-v_w) tangential/normal difference,
+            // which is what the legacy normal-only mirror was missing.
+            const Real dax = xp0 - s.x[q];
+            const Real day = xp1 - s.x[N + q];
+            const Real daz = xp2 - s.x[2 * N + q];
+            Real aw0, aw1, aw2;
+            sph_wall_accel(s, q, aw0, aw1, aw2);
+            PL   = pi_;
+            PR   = pi_ + rhoi * (GRAV * daz
+                                 - (aw0 * dax + aw1 * day + aw2 * daz));
+            rhoL = rhoi;
+            rhoR = Real(1000.0) + PR * (Real(1.0) / (C0 * C0));
+            sph_limit_wall_ghost(PR, rhoR);
+            vg0  = Real(2.0) * s.vx[q]         - vi0;
+            vg1  = Real(2.0) * s.vx[N + q]     - vi1;
+            vg2  = Real(2.0) * s.vx[2 * N + q] - vi2;
+            UL   = vi0 * e0 + vi1 * e1 + vi2 * e2;
+            UR   = vg0 * e0 + vg1 * e1 + vg2 * e2;
+        }
+        else if (dbp && s.itype[q] >= Real(-10.0))
+        {
+            // ---------------- fluid / dynamic boundary particle -------------
+            // Crespo et al. 2007: the rigid wall is a real SPH particle with
+            // its own rho/p/v, not a mirror.  The wall state enters the same
+            // Riemann problem as a fluid neighbour; its density is advanced by
+            // the continuity equation accumulated below.
+            PL   = pi_;
+            PR   = pq;
+            rhoL = rhoi;
+            rhoR = rhoq;
+            UL   = vi0 * e0 + vi1 * e1 + vi2 * e2;
+            UR   = s.vx[q] * e0 + s.vx[N + q] * e1 + s.vx[2 * N + q] * e2;
+            // d rho_q/dt += rho_q (m_p/rho_p) (v_p-v_q).grad_p W
+            const Real dU = (vi0 - s.vx[q]) * w0
+                          + (vi1 - s.vx[N + q]) * w1
+                          + (vi2 - s.vx[2 * N + q]) * w2;
+            atomicAdd(s.drhodt + q, rhoq * (s.mass[p] * rhoi) * dU);
+        }
         else
         {
-            // ---------------- fluid / (solid or wall) ----------------
+            // ---------------- fluid / (solid or legacy wall) -----------------
             PL   = pi_;
             PR   = pi_ - rhoi * GRAV * (-d2);       // x[2][j]-x[2][i]
             rhoL = rhoi;
             rhoR = Real(1000.0) + PR * (Real(1.0) / (C0 * C0));
-            UL   = -(vi0 * s.vecn[q] + vi1 * s.vecn[N + q] + vi2 * s.vecn[2 * N + q]);
+            sph_limit_wall_ghost(PR, rhoR);
+            // the mirror term is taken about the *wall's* velocity, so a
+            // prescribed rotor (or a deck piston) actually drives the fluid;
+            // a wall at rest is bit-identical to the original expression.
+            UL   = -((vi0 - s.vx[q]) * s.vecn[q]
+                   + (vi1 - s.vx[N + q]) * s.vecn[N + q]
+                   + (vi2 - s.vx[2 * N + q]) * s.vecn[2 * N + q]);
             UR   = -UL;
         }
 
@@ -610,13 +908,47 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
                       + Real(0.5) * (Real(0.5) * rhoSum) * C0 * (UL - UR)
                         * sph_min((Real(3.0) / C0) * sph_max(UL - UR, Real(0.0)), Real(1.0));
 
+        // Diagnostic: weighted fluid-wall contact pressure (Adami/legacy only;
+        // DBP already stores its own wall pressure in p[q]).
+        if (!dbp && s.itype[q] <= Real(0.0) && s.itype[q] >= Real(-10.0))
+        {
+            atomicAdd(s.p + q, PM * wc);
+            atomicAdd(s.wallW + q, wc);
+        }
+
         adrho += -Real(2.0) * rhoi * (mq * irhoq) * (UL - UM) * wc;
         const Real c = -Real(2.0) * mq * (PM * irhoi * irhoq);
         ad0 += c * w0; ad1 += c * w1; ad2 += c * w2;
 
-        av0 += Real(2.0) * mq * eta * S * (vi0 - s.vx[q]) * invfac;
-        av1 += Real(2.0) * mq * eta * S * (vi1 - s.vx[N + q]) * invfac;
-        av2 += Real(2.0) * mq * eta * S * (vi2 - s.vx[2 * N + q]) * invfac;
+        av0 += Real(2.0) * mq * eta * S * (vi0 - vg0) * invfac;
+        av1 += Real(2.0) * mq * eta * S * (vi1 - vg1) * invfac;
+        av2 += Real(2.0) * mq * eta * S * (vi2 - vg2) * invfac;
+
+        // physical laminar viscosity: same Laplacian form with nu instead of eta
+        const Real fnu = (sph_nu > 0.0)
+                       ? Real(2.0) * mq * Real(sph_nu) * S * invfac : Real(0.0);
+        av0 += fnu * (vi0 - vg0);
+        av1 += fnu * (vi1 - vg1);
+        av2 += fnu * (vi2 - vg2);
+
+        if (rotor && s.itype[q] == Real(sph_rotor_tag))
+        {
+            // Equal-and-opposite force on the rotor wall particle q (pressure
+            // + viscous part), then its moment about the rotor axis.
+            const Real mp   = s.mass[p];
+            const Real vfac = Real(2.0) * mq * eta * S * invfac + fnu;
+            const Real fx = -(mp * c) * w0 - mp * vfac * (vi0 - vg0);
+            const Real fy = -(mp * c) * w1 - mp * vfac * (vi1 - vg1);
+            const Real fz = -(mp * c) * w2 - mp * vfac * (vi2 - vg2);
+            const Real rx = s.x[q] - Real(sph_rotor_cx);
+            const Real ry = s.x[N + q] - Real(sph_rotor_cy);
+            const Real rz = s.x[2 * N + q] - Real(sph_rotor_cz);
+            const Real ax = Real(sph_rotor_ax), ay = Real(sph_rotor_ay), az = Real(sph_rotor_az);
+            const Real dot = fx * (ay * rz - az * ry)
+                           + fy * (az * rx - ax * rz)
+                           + fz * (ax * ry - ay * rx);
+            atomicAdd((Real*)sph_torq_ptr + q, dot);
+        }
 
         asurf += S * mq * irhoq;
     });
@@ -697,6 +1029,9 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
     const Real invC02 = Real(1.0) / (C0 * C0);
     const Real b3     = Real(3.0) * invC0;
     const Real qC0    = Real(0.25) * C0;
+    const bool rotor  = (sph_rotor_on != 0);
+    const bool dbp    = (sph_wall_dbp != 0);
+    const bool adami  = (sph_wall_adami != 0);
 
     const Real xp0 = s.x[p], xp1 = s.x[p + N], xp2 = s.x[p + 2 * N];
     const Real vi0 = s.vx[p], vi1 = s.vx[N + p], vi2 = s.vx[2 * N + p];
@@ -717,26 +1052,58 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
         const Real volq = s.mass[q] * s.irho[q];
         // D1: the deck index, see sph_pair_hi / the comment in k_pass1_fluid
         const Real sfd = s.SurFD[sph_pair_hi(s, p, q)];
-        const Real eta = (fabs(sfd) < Real(2.5)) ? Real(0.001) : Real(0.00002);
-        const Real dv0 = vi0 - s.vx[q];
-        const Real dv1 = vi1 - s.vx[N + q];
-        const Real dv2 = vi2 - s.vx[2 * N + q];
-
+        const Real eta = (fabs(sfd) < Real(2.5)) ? Real(sph_eta_surf) : Real(sph_eta_int);
+        Real vg0 = s.vx[q], vg1 = s.vx[N + q], vg2 = s.vx[2 * N + q];
         Real PR, rhoR, dUraw;
         const bool fluid = s.itype[q] > Real(0.0);
+        const bool dbp_wall = dbp && !fluid && s.itype[q] >= Real(-10.0);
+        const bool adami_wall = adami && !fluid && s.itype[q] >= Real(-10.0);
         if (fluid)
         {
             PR    = s.p[q];
             rhoR  = s.rho[q];
-            dUraw = dv0 * d0 + dv1 * d1 + dv2 * d2;         // (vi-vq).d, /dr later
+        }
+        else if (adami_wall)
+        {
+            // Adami 2012 ghost: p_g = p_i + rho_i (g - a_w).(r_i-r_g),
+            // v_g = 2 v_w - v_i.  d0..d2 are r_i-r_g.
+            Real aw0, aw1, aw2;
+            sph_wall_accel(s, q, aw0, aw1, aw2);
+            PR    = pi_ + rhoi * (GRAV * d2
+                                  - (aw0 * d0 + aw1 * d1 + aw2 * d2));
+            rhoR  = Real(1000.0) + PR * invC02;
+            sph_limit_wall_ghost(PR, rhoR);
+            vg0   = Real(2.0) * s.vx[q]         - vi0;
+            vg1   = Real(2.0) * s.vx[N + q]     - vi1;
+            vg2   = Real(2.0) * s.vx[2 * N + q] - vi2;
+        }
+        else if (dbp_wall)
+        {
+            // Dynamic boundary particle: its own rho/p/v enter the same
+            // Riemann problem.  dU = -(dUraw*pinv) below, exactly the fluid
+            // branch's (vi-vq).e.
+            PR    = s.p[q];
+            rhoR  = s.rho[q];
         }
         else
         {
             PR    = pi_ + rhoi * GRAV * d2;                 // pi - rho g (z_q - z_p)
             rhoR  = Real(1000.0) + PR * invC02;
-            dUraw = Real(-2.0) * (vi0 * s.vecn[q] + vi1 * s.vecn[N + q]
-                                  + vi2 * s.vecn[2 * N + q]);
+            sph_limit_wall_ghost(PR, rhoR);
         }
+
+        const Real dv0 = vi0 - vg0;
+        const Real dv1 = vi1 - vg1;
+        const Real dv2 = vi2 - vg2;
+
+        if (fluid || dbp_wall || adami_wall)
+            dUraw = dv0 * d0 + dv1 * d1 + dv2 * d2;         // (vi-vg).d, /dr later
+        else
+            // mirror about the *wall's* velocity: a prescribed rotor (or a deck
+            // piston) drives the fluid through this term; a wall at rest is
+            // bit-identical to the original expression.
+            dUraw = Real(-2.0) * (dv0 * s.vecn[q] + dv1 * s.vecn[N + q]
+                                  + dv2 * s.vecn[2 * N + q]);
 
         // one division gives 1/rhoSum, 1/dr and 1/(dr^2+eps2)
         const Real rhoSum = rhoi + rhoR;
@@ -747,13 +1114,28 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
         const Real pinv   = t1 * den_v;                     // 1/dr
         const Real inv_v  = t1 * dr;                        // 1/(dr^2+eps2)
 
-        const Real dU    = fluid ? -(dUraw * pinv) : dUraw;  // UL - UR
+        const Real dU    = (fluid || dbp_wall || adami_wall)
+                             ? -(dUraw * pinv) : dUraw;     // UL - UR
         const Real ULmUM = Real(0.5) * dU - (pi_ - PR) * inv_rs * invC0;
         const Real beta  = sph_min(b3 * sph_max(dU, Real(0.0)), Real(1.0));
         const Real PM    = Real(0.5) * (pi_ + PR) + qC0 * rhoSum * dU * beta;
 
+        // Diagnostic: weighted fluid-wall contact pressure (Adami/legacy only).
+        if (!dbp && s.itype[q] <= Real(0.0) && s.itype[q] >= Real(-10.0))
+        {
+            atomicAdd(s.p + q, PM * wc);
+            atomicAdd(s.wallW + q, wc);
+        }
+
         const Real gk = wc * pinv;                          // gradW = gk * d
         const Real S  = gk * r2;                            // gradW . d
+
+        if (dbp_wall)
+        {
+            // Continuity equation of the wall particle q:
+            // d rho_q/dt += rho_q (m_p/rho_p) (v_p-v_q).grad_p W
+            atomicAdd(s.drhodt + q, s.rho[q] * (s.mass[p] * rhoi) * gk * dUraw);
+        }
 
         adrho += Real(-2.0) * rhoi * volq * ULmUM * wc;
         const Real cg = Real(-2.0) * volq * irhoi * PM * gk;
@@ -761,6 +1143,29 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
 
         const Real f = Real(2.0) * volq * eta * S * inv_v;
         av0 += f * dv0; av1 += f * dv1; av2 += f * dv2;
+
+        // physical laminar viscosity (Shao & Lo form), see k_pass1_fluid
+        const Real fnu = (sph_nu > 0.0) ? Real(2.0) * volq * Real(sph_nu) * S * inv_v
+                                        : Real(0.0);
+        av0 += fnu * dv0; av1 += fnu * dv1; av2 += fnu * dv2;
+
+        if (rotor && s.itype[q] == Real(sph_rotor_tag))
+        {
+            // Equal-and-opposite force on the rotor wall particle q (pressure
+            // + viscous part), then its moment about the rotor axis.
+            const Real mp  = s.mass[p];
+            const Real fx = -(mp * cg) * d0 - mp * (f + fnu) * dv0;
+            const Real fy = -(mp * cg) * d1 - mp * (f + fnu) * dv1;
+            const Real fz = -(mp * cg) * d2 - mp * (f + fnu) * dv2;
+            const Real rx = s.x[q] - Real(sph_rotor_cx);
+            const Real ry = s.x[N + q] - Real(sph_rotor_cy);
+            const Real rz = s.x[2 * N + q] - Real(sph_rotor_cz);
+            const Real ax = Real(sph_rotor_ax), ay = Real(sph_rotor_ay), az = Real(sph_rotor_az);
+            const Real dot = fx * (ay * rz - az * ry)
+                           + fy * (az * rx - ax * rz)
+                           + fz * (ax * ry - ay * rx);
+            atomicAdd((Real*)sph_torq_ptr + q, dot);
+        }
 
         asurf += S * volq;
     };
@@ -1101,10 +1506,12 @@ __global__ void k_constitution(SphPtrsT<Real> s)
 template <class Real>
 __global__ void k_pass2_fluid(SphPtrsT<Real> s)
 {
-    const Real invh = sph_inv_h<Real>();
-
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
     if (p >= s.d.ntotal) return;
+
+    const Real hp   = s.h[p];
+    const Real invh = Real(1.0) / (Real(1.5) * hp);
+    const Real wcoe = Real(21.0) / (Real(256.0) * Real(SPH_PI_) * hp * hp * hp);
 
     const Real xp0 = s.x[p], xp1 = s.x[N + p], xp2 = s.x[2 * N + p];
 
@@ -1150,7 +1557,10 @@ __global__ void k_pass2_fluid(SphPtrsT<Real> s)
         const Real coef = (pi_ * rhoq + PR * rhoi) / (rhoi + rhoq);
         const Real k = -Real(2.0) * (mq / (rhoi * rhoq)) * coef;
 
-        const Real wc = sph_wq<Real>(qk);
+        const Real tt = Real(2.0) - qk;
+        const Real wc = (qk <= Real(2.0))
+                      ? wcoe * (Real(1.0) + Real(2.0) * qk) * tt * tt * tt * tt
+                      : Real(0.0);
         a0 += k * (wc * (d0 * pinv));
         a1 += k * (wc * (d1 * pinv));
         a2 += k * (wc * (d2 * pinv));
@@ -1480,12 +1890,37 @@ __global__ void k_update_fluid(SphPtrsT<Real> s, int reflect_guard)
         const Real y = dt * s.drhodt[i] - s.rhoc[i];
         r = s.rho[i] + y;
         s.rhoc[i] = (r - s.rho[i]) - y;
-        if (r < Real(960.0)) { r = Real(960.0); s.rhoc[i] = Real(0.0); }
+        if (r < Real(sph_rho_min)) { r = Real(sph_rho_min); s.rhoc[i] = Real(0.0); }
     }
     else
     {
         r = s.rho[i] + dt * s.drhodt[i];
-        if (r < Real(960.0)) r = Real(960.0);
+        if (r < Real(sph_rho_min)) r = Real(sph_rho_min);
+    }
+
+    // Dynamic alpha transport (homogeneous-mixture first moment):
+    //   D alpha / Dt = (1-alpha) div v + (alpha_eq - alpha)/tau
+    // alpha_eq = 1 when the local (unclamped) EOS pressure is below p_vap,
+    // 0 otherwise.  The mixture density is rho = (1-alpha) rho_l + alpha rho_cav,
+    // so a growing cavity really grows in volume instead of only lowering p.
+    if (sph_cav_alpha != 0 && sph_p_vap < 0.0)
+    {
+        const Real C0 = Real(SPH_C0);
+        const Real rho_l = (r > Real(1.0)) ? r : Real(1.0);
+        const Real p_l = C0 * C0 * (rho_l - Real(1000.0));
+        const Real aeq = (p_l < Real(sph_p_vap)) ? Real(1.0) : Real(0.0);
+        Real a = s.alpha[i];
+        const Real divv = -s.drhodt[i] / rho_l;
+        a += dt * ((Real(1.0) - a) * divv
+                   + (aeq - a) * Real(Real(1.0) / Real(sph_cav_tau)));
+        if (a < Real(0.0)) a = Real(0.0);
+        if (a > Real(1.0)) a = Real(1.0);
+        s.alpha[i] = a;
+        if (a > Real(0.0))
+        {
+            r = (Real(1.0) - a) * rho_l + a * Real(sph_rho_cav);
+            if (r < Real(sph_rho_min)) r = Real(sph_rho_min);
+        }
     }
     s.rho[i] = r;
 
@@ -1526,6 +1961,36 @@ __global__ void k_update_solid(SphPtrsT<Real> s, int base)
     Real v1 = s.vx[N + i]     + dt * s.PIJW[N + i]     + dt * s.SForce[N + i];
     Real v2 = s.vx[2 * N + i] + dt * s.PIJW[2 * N + i] + dt * s.SForce[2 * N + i] - dt * GRAV;
 
+    // Elastic rotor: the body frame rotates, so the momentum equation needs the
+    // fictitious terms -- centrifugal -w x (w x r) and Coriolis -2 w x u_dot
+    // (u_dot = the velocity relative to the frame).  Without them the impeller
+    // would miss the centrifugal load entirely at these speeds.
+    if (s.itype[i] == Real(sph_rotor_tag))
+    {
+        const Real om = Real(sph_rotor_om);
+        const Real ax = Real(sph_rotor_ax), ay = Real(sph_rotor_ay), az = Real(sph_rotor_az);
+        const Real rx = s.x[i] - Real(sph_rotor_cx);
+        const Real ry = s.x[N + i] - Real(sph_rotor_cy);
+        const Real rz = s.x[2 * N + i] - Real(sph_rotor_cz);
+        // velocity relative to the rigid rotation
+        const Real u0 = v0 - om * (ay * rz - az * ry);
+        const Real u1 = v1 - om * (az * rx - ax * rz);
+        const Real u2 = v2 - om * (ax * ry - ay * rx);
+        // a_cent = -w x (w x r) = w^2 * (r - (w.r) w),   |w| axis is unit
+        const Real wr = ax * rx + ay * ry + az * rz;
+        const Real w2 = om * om;
+        const Real acx = w2 * (rx - wr * ax);
+        const Real acy = w2 * (ry - wr * ay);
+        const Real acz = w2 * (rz - wr * az);
+        // a_cor = -2 w x u_dot
+        const Real ccx = -Real(2.0) * om * (ay * u2 - az * u1);
+        const Real ccy = -Real(2.0) * om * (az * u0 - ax * u2);
+        const Real ccz = -Real(2.0) * om * (ax * u1 - ay * u0);
+        v0 += dt * (acx + ccx);
+        v1 += dt * (acy + ccy);
+        v2 += dt * (acz + ccz);
+    }
+
     // 1.cpp:196 -- hold the solid against the tank walls.  This is the clamp the
     // new-case 1.cpp has commented out; without it the structure has no support
     // at all (there is no solid-wall interaction term, only solid-solid and
@@ -1562,10 +2027,26 @@ __global__ void k_update_pos(SphPtrsT<Real> s)
         // only needed for the neighbour search and the coupling geometry.
         const bool solid = s.itype[i] < Real(-10.0);
         Real* b = solid ? s.u : s.x;
+        // A rotor solid moves with the body frame: the position integration
+        // carries only the velocity RELATIVE to the rigid rotation (the rigid
+        // part is applied by k_rotor_v), so a pure rotation adds no strain.
+        Real vx = s.vx[i], vy = s.vx[N + i], vz = s.vx[2 * N + i];
+        if (s.itype[i] == Real(sph_rotor_tag))
+        {
+            const Real rx = s.x[i] - Real(sph_rotor_cx);
+            const Real ry = s.x[N + i] - Real(sph_rotor_cy);
+            const Real rz = s.x[2 * N + i] - Real(sph_rotor_cz);
+            const Real om = Real(sph_rotor_om);
+            const Real ax = Real(sph_rotor_ax), ay = Real(sph_rotor_ay), az = Real(sph_rotor_az);
+            vx -= om * (ay * rz - az * ry);
+            vy -= om * (az * rx - ax * rz);
+            vz -= om * (ax * ry - ay * rx);
+        }
         for (int c = 0; c < 3; ++c)
         {
             const int j = c * N + i;
-            const Real y = dt * s.vx[j] - s.xc[j];
+            const Real vc = (c == 0) ? vx : ((c == 1) ? vy : vz);
+            const Real y = dt * vc - s.xc[j];
             const Real tsum = b[j] + y;
             s.xc[j] = (tsum - b[j]) - y;
             b[j] = tsum;
@@ -1574,12 +2055,166 @@ __global__ void k_update_pos(SphPtrsT<Real> s)
         }
         return;
     }
-    s.x[i]         = s.x[i]         + dt * s.vx[i];
-    s.x[N + i]     = s.x[N + i]     + dt * s.vx[N + i];
-    s.x[2 * N + i] = s.x[2 * N + i] + dt * s.vx[2 * N + i];
+    Real vx = s.vx[i], vy = s.vx[N + i], vz = s.vx[2 * N + i];
+    if (s.itype[i] == Real(sph_rotor_tag))
+    {
+        const Real rx = s.x[i] - Real(sph_rotor_cx);
+        const Real ry = s.x[N + i] - Real(sph_rotor_cy);
+        const Real rz = s.x[2 * N + i] - Real(sph_rotor_cz);
+        const Real om = Real(sph_rotor_om);
+        const Real ax = Real(sph_rotor_ax), ay = Real(sph_rotor_ay), az = Real(sph_rotor_az);
+        vx -= om * (ay * rz - az * ry);
+        vy -= om * (az * rx - ax * rz);
+        vz -= om * (ax * ry - ay * rx);
+    }
+    s.x[i]         = s.x[i]         + dt * vx;
+    s.x[N + i]     = s.x[N + i]     + dt * vy;
+    s.x[2 * N + i] = s.x[2 * N + i] + dt * vz;
     s.xf[i]         = (float)s.x[i];
     s.xf[N + i]     = (float)s.x[N + i];
     s.xf[2 * N + i] = (float)s.x[2 * N + i];
+}
+
+// ---------------------------------------------------------------------------
+// Prescribed rotor: v = omega * (axis x (x - center)) for every particle whose
+// itype equals the rotor tag, and the same rotation applied to its surface
+// normal (vecn is otherwise frozen at its initial orientation, which would
+// kill the tangential drive of a rotating wall).  omega and theta are passed
+// from the host: a prescribed rotor keeps omega constant, a free rotor
+// integrates the fluid torque (see SPH_ROTOR_FREE).  Launched on the
+// single-GPU path right before k_update_pos; the decomposed path is refused
+// by the host when a rotor is set, because wall ghosts would keep stale
+// velocities there.
+// ---------------------------------------------------------------------------
+template <class Real>
+__global__ void k_rotor_v(SphPtrsT<Real> s, Real theta, Real omega, Real dtheta)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.d.num) return;
+    if (s.itype[i] != Real(sph_rotor_tag)) return;
+    const Real ax = Real(sph_rotor_ax), ay = Real(sph_rotor_ay), az = Real(sph_rotor_az);
+
+    if (s.itype[i] < Real(-10.0))
+    {
+        // ---------------- elastic rotor ----------------
+        // Rotate the BODY by dtheta: only the CURRENT position and the velocity
+        // vector.  X0, A and solidPack are the reference configuration built at
+        // init from the body frame and MUST NOT be rotated -- the fp32 path
+        // builds the deformation gradient from the displacement differences
+        // u_q-u_p against that fixed reference, so rotating X0 corrupts the
+        // gradient operator and turns a pure rotation into a huge spurious
+        // strain (measured: several kPa of stress after two steps).
+        // u is re-derived as x - X0 so the fp32 position integration keeps the
+        // rotation.
+        const Real c = cos(dtheta), sn = sin(dtheta), k1 = Real(1.0) - c;
+        const Real cx = Real(sph_rotor_cx), cy = Real(sph_rotor_cy), cz = Real(sph_rotor_cz);
+        const Real q0 = s.x[i] - cx, q1 = s.x[N + i] - cy, q2 = s.x[2 * N + i] - cz;
+        const Real dd = ax * q0 + ay * q1 + az * q2;
+        s.x[i]         = q0 * c + (ay * q2 - az * q1) * sn + ax * dd * k1 + cx;
+        s.x[N + i]     = q1 * c + (az * q0 - ax * q2) * sn + ay * dd * k1 + cy;
+        s.x[2 * N + i] = q2 * c + (ax * q1 - ay * q0) * sn + az * dd * k1 + cz;
+        s.xf[i]         = (float)s.x[i];
+        s.xf[N + i]     = (float)s.x[N + i];
+        s.xf[2 * N + i] = (float)s.x[2 * N + i];
+        s.u[i]         = s.x[i]         - s.X0[i];
+        s.u[N + i]     = s.x[N + i]     - s.X0[N + i];
+        s.u[2 * N + i] = s.x[2 * N + i] - s.X0[2 * N + i];
+
+        const Real v0 = s.vx[i], v1 = s.vx[N + i], v2 = s.vx[2 * N + i];
+        // v = omega x r + (elastic deviation), deviation rotated with the body
+        const Real om = omega;
+        const Real e0 = v0 - om * (ay * q2 - az * q1);
+        const Real e1 = v1 - om * (az * q0 - ax * q2);
+        const Real e2 = v2 - om * (ax * q1 - ay * q0);
+        const Real ed = ax * e0 + ay * e1 + az * e2;
+        const Real re0 = e0 * c + (ay * e2 - az * e1) * sn + ax * ed * k1;
+        const Real re1 = e1 * c + (az * e0 - ax * e2) * sn + ay * ed * k1;
+        const Real re2 = e2 * c + (ax * e1 - ay * e0) * sn + az * ed * k1;
+        const Real nrx = s.x[i] - cx, nry = s.x[N + i] - cy, nrz = s.x[2 * N + i] - cz;
+        s.vx[i]         = om * (ay * nrz - az * nry) + re0;
+        s.vx[N + i]     = om * (az * nrx - ax * nrz) + re1;
+        s.vx[2 * N + i] = om * (ax * nry - ay * nrx) + re2;
+        return;
+    }
+
+    // ---------------- rigid wall rotor ----------------
+    // Rotate the body here, exactly, and leave only the rigid velocity in vx:
+    // k_update_pos subtracts omega x r for every rotor particle, so the rigid
+    // part must be applied exactly once, in this kernel.  (Rotating in the
+    // position update instead -- x += dt * omega x r -- is the older path, and
+    // it lets the radius creep by |omega x r|^2 dt^2 / 2 per step; with the
+    // subtraction in place it would not move at all.)
+    const Real cx = Real(sph_rotor_cx), cy = Real(sph_rotor_cy), cz = Real(sph_rotor_cz);
+    const Real c = cos(dtheta), sn = sin(dtheta), k1 = Real(1.0) - c;
+    const Real p0 = s.x[i] - cx, p1 = s.x[N + i] - cy, p2 = s.x[2 * N + i] - cz;
+    const Real pd = ax * p0 + ay * p1 + az * p2;
+    const Real rx = p0 * c + (ay * p2 - az * p1) * sn + ax * pd * k1;
+    const Real ry = p1 * c + (az * p0 - ax * p2) * sn + ay * pd * k1;
+    const Real rz = p2 * c + (ax * p1 - ay * p0) * sn + az * pd * k1;
+    s.x[i]         = rx + cx;
+    s.x[N + i]     = ry + cy;
+    s.x[2 * N + i] = rz + cz;
+    s.xf[i]         = (float)s.x[i];
+    s.xf[N + i]     = (float)s.x[N + i];
+    s.xf[2 * N + i] = (float)s.x[2 * N + i];
+
+    const Real om = omega;
+    s.vx[i]         = om * (ay * rz - az * ry);
+    s.vx[N + i]     = om * (az * rx - ax * rz);
+    s.vx[2 * N + i] = om * (ax * ry - ay * rx);
+
+    if (sph_rotor_vecn0 != nullptr)
+    {
+        const Real* n0 = (const Real*)sph_rotor_vecn0;
+        const Real n0x = n0[i], n0y = n0[N + i], n0z = n0[2 * N + i];
+        const Real ct = cos(theta), st = sin(theta);
+        const Real d = ax * n0x + ay * n0y + az * n0z;
+        const Real k = Real(1.0) - ct;
+        s.vecn[i]         = n0x * ct + (ay * n0z - az * n0y) * st + ax * d * k;
+        s.vecn[N + i]     = n0y * ct + (az * n0x - ax * n0z) * st + ay * d * k;
+        s.vecn[2 * N + i] = n0z * ct + (ax * n0y - ay * n0x) * st + az * d * k;
+    }
+}
+
+// Reduce the per-particle torque scratch to one double (total moment about the
+// rotor axis).  The scratch is zeroed by the host before pass1 each step and
+// accumulates every fluid -> rotor pair through atomicAdd.
+template <class Real>
+__global__ void k_torq_reduce(const Real* __restrict__ torq, int num, double* __restrict__ out)
+{
+    __shared__ double sh[256];
+    const int t = threadIdx.x;
+    const int p = blockIdx.x * 256 + t;
+    sh[t] = (p < num) ? (double)torq[p] : 0.0;
+    __syncthreads();
+    for (int s2 = 128; s2 > 0; s2 >>= 1)
+    {
+        if (t < s2) sh[t] += sh[t + s2];
+        __syncthreads();
+    }
+    if (t == 0) atomicAdd(out, sh[0]);
+}
+
+// Resume support: a checkpoint stores vecn at the current rotation angle, but
+// k_rotor_v needs the t = 0 reference normals.  Rotate the restored normals
+// back by theta into the vecn0 buffer (the first step's pass1 still uses the
+// checkpoint's own vecn, which matches the restored positions).
+template <class Real>
+__global__ void k_rotor_unrotate(SphPtrsT<Real> s, Real theta)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.d.num) return;
+    if (s.itype[i] != Real(sph_rotor_tag)) return;
+    if (sph_rotor_vecn0 == nullptr) return;
+    Real* n0 = (Real*)sph_rotor_vecn0;
+    const Real v0 = s.vecn[i], v1 = s.vecn[N + i], v2 = s.vecn[2 * N + i];
+    const Real c = cos(theta), sn = -sin(theta);          // rotate by -theta
+    const Real ax = Real(sph_rotor_ax), ay = Real(sph_rotor_ay), az = Real(sph_rotor_az);
+    const Real d = ax * v0 + ay * v1 + az * v2;
+    const Real k = Real(1.0) - c;
+    n0[i]         = v0 * c + (ay * v2 - az * v1) * sn + ax * d * k;
+    n0[N + i]     = v1 * c + (az * v0 - ax * v2) * sn + ay * d * k;
+    n0[2 * N + i] = v2 * c + (ax * v1 - ay * v0) * sn + az * d * k;
 }
 
 // ---------------------------------------------------------------------------
@@ -1784,9 +2419,7 @@ __global__ void k_xch_fixup(SphPtrsT<Real> s, int base, int nfluid_ghost)
     if (i - base < nfluid_ghost)
     {
         const Real C0 = Real(SPH_C0);
-        Real pv = C0 * C0 * (rho - Real(1000.0));
-        if (rho < Real(1000.0)) pv = Real(0.0);
-        s.p[i] = pv;
+        s.p[i] = sph_pressure_eos<Real>(rho, C0);
     }
 }
 
@@ -1950,6 +2583,52 @@ void sph_set_soldbox(int on, double z, double y0, double y1)
     sph_apply_soldbox();
 }
 
+// ---------------------------------------------------------------------------
+// Prescribed rotor (single-GPU path), see sph.h.  The host parses
+// SPH_ROTOR="cx,cy,cz,ax,ay,az,omega" and installs the parameters here; the
+// pass1_fluid wall branch reads the device symbols, so the host never touches
+// the kernel signatures.
+// ---------------------------------------------------------------------------
+static int    sph_rotor_on_host = 0;
+static double sph_rotor_cx_host = 0.0, sph_rotor_cy_host = 0.0, sph_rotor_cz_host = 0.0;
+static double sph_rotor_ax_host = 0.0, sph_rotor_ay_host = 0.0, sph_rotor_az_host = 1.0;
+static double sph_rotor_om_host = 0.0;
+static double sph_rotor_tag_host = -3.0;
+
+void sph_apply_rotor()
+{
+    cudaMemcpyToSymbol(sph_rotor_on,  &sph_rotor_on_host,  sizeof(int));
+    cudaMemcpyToSymbol(sph_rotor_cx,  &sph_rotor_cx_host,  sizeof(double));
+    cudaMemcpyToSymbol(sph_rotor_cy,  &sph_rotor_cy_host,  sizeof(double));
+    cudaMemcpyToSymbol(sph_rotor_cz,  &sph_rotor_cz_host,  sizeof(double));
+    cudaMemcpyToSymbol(sph_rotor_ax,  &sph_rotor_ax_host,  sizeof(double));
+    cudaMemcpyToSymbol(sph_rotor_ay,  &sph_rotor_ay_host,  sizeof(double));
+    cudaMemcpyToSymbol(sph_rotor_az,  &sph_rotor_az_host,  sizeof(double));
+    cudaMemcpyToSymbol(sph_rotor_om,  &sph_rotor_om_host,  sizeof(double));
+    cudaMemcpyToSymbol(sph_rotor_tag, &sph_rotor_tag_host, sizeof(double));
+}
+
+void sph_set_rotor(int on, double cx, double cy, double cz,
+                   double ax, double ay, double az, double omega, double tag)
+{
+    sph_rotor_on_host = on ? 1 : 0;
+    sph_rotor_cx_host = cx; sph_rotor_cy_host = cy; sph_rotor_cz_host = cz;
+    sph_rotor_ax_host = ax; sph_rotor_ay_host = ay; sph_rotor_az_host = az;
+    sph_rotor_om_host = omega;
+    sph_rotor_tag_host = tag;
+    sph_apply_rotor();
+}
+
+void sph_set_rotor_torq(void* dev_ptr)
+{
+    cudaMemcpyToSymbol(sph_torq_ptr, &dev_ptr, sizeof(void*));
+}
+
+void sph_set_rotor_vecn0(void* dev_ptr)
+{
+    cudaMemcpyToSymbol(sph_rotor_vecn0, &dev_ptr, sizeof(void*));
+}
+
 int gra_fallback_count()
 {
     int n = 0;
@@ -1981,6 +2660,12 @@ template <class Real>
 void launch_copy_xf(SphPtrsT<Real> s, cudaStream_t st)
 {
     k_copy_xf<Real><<<nblocks(s.d.numP), BLK, 0, st>>>(s);
+}
+
+template <class Real>
+void launch_cavity_seed(SphPtrsT<Real> s, cudaStream_t st)
+{
+    k_cavity_seed<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
 }
 
 template <class Real>
@@ -2084,6 +2769,22 @@ void launch_prepare(SphPtrsT<Real> s, cudaStream_t st)
 }
 
 template <class Real>
+void launch_update_wall(SphPtrsT<Real> s, cudaStream_t st)
+{
+    const int n = s.d.num - s.d.nall;
+    if (n <= 0) return;
+    k_update_wall<Real><<<nblocks(n), BLK, 0, st>>>(s);
+}
+
+template <class Real>
+void launch_finalize_wall_p(SphPtrsT<Real> s, cudaStream_t st)
+{
+    const int n = s.d.num - s.d.nall;
+    if (n <= 0) return;
+    k_finalize_wall_p<Real><<<nblocks(n), BLK, 0, st>>>(s);
+}
+
+template <class Real>
 void launch_pass1(SphPtrsT<Real> s, cudaStream_t st)
 {
     launch_pass1_fluid(s, st);
@@ -2177,6 +2878,91 @@ template <class Real>
 void launch_update_pos(SphPtrsT<Real> s, cudaStream_t st)
 {
     k_update_pos<Real><<<nblocks(s.d.num), BLK, 0, st>>>(s);
+}
+
+template <class Real>
+void launch_rotor_v(SphPtrsT<Real> s, Real theta, Real omega, Real dtheta, cudaStream_t st)
+{
+    k_rotor_v<Real><<<nblocks(s.d.num), BLK, 0, st>>>(s, theta, omega, dtheta);
+}
+
+template <class Real>
+void launch_torq_reduce(const Real* torq, int num, double* out, cudaStream_t st)
+{
+    const int nb = num > 0 ? (num + 255) / 256 : 1;
+    k_torq_reduce<Real><<<nb, 256, 0, st>>>(torq, num, out);
+}
+
+void sph_set_rotor_omega(double om)
+{
+    cudaMemcpyToSymbol(sph_rotor_om, &om, sizeof(double));
+}
+
+void sph_set_nu(double nu)
+{
+    cudaMemcpyToSymbol(sph_nu, &nu, sizeof(double));
+}
+
+void sph_set_eta(double eta_int, double eta_surf)
+{
+    cudaMemcpyToSymbol(sph_eta_int, &eta_int, sizeof(double));
+    cudaMemcpyToSymbol(sph_eta_surf, &eta_surf, sizeof(double));
+}
+
+void sph_set_wall_dbp(int on)
+{
+    cudaMemcpyToSymbol(sph_wall_dbp, &on, sizeof(int));
+}
+
+void sph_set_wall_adami(int on)
+{
+    cudaMemcpyToSymbol(sph_wall_adami, &on, sizeof(int));
+}
+
+void sph_set_p_vap(double p_vap)
+{
+    cudaMemcpyToSymbol(sph_p_vap, &p_vap, sizeof(double));
+}
+
+void sph_set_rho_min(double rho_min)
+{
+    cudaMemcpyToSymbol(sph_rho_min, &rho_min, sizeof(double));
+}
+
+void sph_set_rho_cav(double rho_cav)
+{
+    cudaMemcpyToSymbol(sph_rho_cav, &rho_cav, sizeof(double));
+}
+
+void sph_set_cav_bc(int on)
+{
+    cudaMemcpyToSymbol(sph_cav_bc, &on, sizeof(int));
+}
+
+void sph_set_cav_alpha(int on)
+{
+    cudaMemcpyToSymbol(sph_cav_alpha, &on, sizeof(int));
+}
+
+void sph_set_cav_seed_r(double r)
+{
+    cudaMemcpyToSymbol(sph_cav_seed_r, &r, sizeof(double));
+}
+
+void sph_set_cav_tau(double tau)
+{
+    cudaMemcpyToSymbol(sph_cav_tau, &tau, sizeof(double));
+}
+
+void sph_set_h_cap(double cap)
+{
+    cudaMemcpyToSymbol(sph_h_cap, &cap, sizeof(double));
+}
+
+template <class Real>
+void launch_rotor_unrotate(SphPtrsT<Real> s, Real theta, cudaStream_t st)
+{
+    k_rotor_unrotate<Real><<<nblocks(s.d.num), BLK, 0, st>>>(s, theta);
 }
 
 template <class Real>
@@ -2295,6 +3081,7 @@ void launch_disp_store(const unsigned long long* d_max, double* d_out, cudaStrea
     template void launch_cell_hist<Real>(SphPtrsT<Real>, int*, int*, int*, cudaStream_t); \
     template void launch_build_solid_pack<Real>(SphPtrsT<Real>, cudaStream_t);            \
     template void launch_copy_xf<Real>(SphPtrsT<Real>, cudaStream_t);                    \
+    template void launch_cavity_seed<Real>(SphPtrsT<Real>, cudaStream_t);                \
     template void launch_solid_pair_count<Real>(SphPtrsT<Real>, int*, cudaStream_t);     \
     template void launch_solid_pair_fill<Real>(SphPtrsT<Real>, int*, cudaStream_t);      \
     template void launch_fluid_nbr_build<Real>(SphPtrsT<Real>, cudaStream_t);            \
@@ -2311,8 +3098,13 @@ void launch_disp_store(const unsigned long long* d_max, double* d_out, cudaStrea
     template void launch_pass2_fluid<Real>(SphPtrsT<Real>, cudaStream_t);               \
     template void launch_pass2_solid<Real>(SphPtrsT<Real>, cudaStream_t);               \
     template void launch_update_fluid<Real>(SphPtrsT<Real>, cudaStream_t);              \
+    template void launch_update_wall<Real>(SphPtrsT<Real>, cudaStream_t);               \
+    template void launch_finalize_wall_p<Real>(SphPtrsT<Real>, cudaStream_t);           \
     template void launch_update_solid<Real>(SphPtrsT<Real>, cudaStream_t);              \
     template void launch_update_pos<Real>(SphPtrsT<Real>, cudaStream_t);                \
+    template void launch_rotor_v<Real>(SphPtrsT<Real>, Real, Real, Real, cudaStream_t); \
+    template void launch_rotor_unrotate<Real>(SphPtrsT<Real>, Real, cudaStream_t);\
+    template void launch_torq_reduce<Real>(const Real*, int, double*, cudaStream_t);   \
     template void launch_constitution<Real>(SphPtrsT<Real>, cudaStream_t);              \
     template void launch_pass2<Real>(SphPtrsT<Real>, cudaStream_t);                     \
     template void launch_update<Real>(SphPtrsT<Real>, cudaStream_t);                    \

@@ -619,8 +619,14 @@ def build(case, base_dir, verbose=True):
     return grid, parts
 
 
-def assemble(grid, parts):
-    """(rows_by_block, report) with rows ordered fluid | solid | wall."""
+def assemble(grid, parts, return_pids=False):
+    """(rows_by_block, report) with rows ordered fluid | solid | wall.
+
+    With ``return_pids=True`` also returns {role: part_index_per_row}, where
+    part_index is 1-based into ``parts`` (0 would be empty).  The index is in
+    the same row order as the deck, so a result frame can be split by the
+    original part (water_lower / water_upper / pump / pipes / ...).
+    """
     n = len(parts)
     rho_lut = np.full(n + 1, 1000.0)
     itype_lut = np.zeros(n + 1)
@@ -633,6 +639,7 @@ def assemble(grid, parts):
         vel_lut[c + 1] = p["vel"]
     flat = pid.ravel()
     rows, report = [], {}
+    pids = {}
     for role in BLOCKS:
         ids = np.array([c + 1 for c, p in enumerate(parts) if p["role"] == role],
                        dtype=np.int16)
@@ -642,6 +649,7 @@ def assemble(grid, parts):
             report[role] = dict(n=0)
             continue
         p = flat[sel]
+        pids[role] = p.astype(np.int16, copy=True)
         rho = rho_lut[p]
         r = np.empty((sel.size, 14))
         r[:, 0:3] = grid.positions(sel).T
@@ -655,7 +663,7 @@ def assemble(grid, parts):
         rows.append(r)
         report[role] = dict(n=int(sel.size),
                             parts=[q["name"] for q in parts if q["role"] == role])
-    return rows, report
+    return (rows, report, pids) if return_pids else (rows, report)
 
 
 # --------------------------------------------------------------------------

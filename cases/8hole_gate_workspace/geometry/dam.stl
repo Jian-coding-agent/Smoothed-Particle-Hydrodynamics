@@ -1,0 +1,86 @@
+solid dam
+  facet normal 1 0 0
+    outer loop
+      vertex 3.51 0.01 0.01
+      vertex 3.51 3.3 0.01
+      vertex 3.51 3.3 1
+    endloop
+  endfacet
+  facet normal 1 0 0
+    outer loop
+      vertex 3.51 0.01 0.01
+      vertex 3.51 3.3 1
+      vertex 3.51 0.01 1
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 3.6 0.01 0.01
+      vertex 3.6 3.3 1
+      vertex 3.6 3.3 0.01
+    endloop
+  endfacet
+  facet normal -1 0 0
+    outer loop
+      vertex 3.6 0.01 0.01
+      vertex 3.6 0.01 1
+      vertex 3.6 3.3 1
+    endloop
+  endfacet
+  facet normal 0 1 0
+    outer loop
+      vertex 3.51 0.01 0.01
+      vertex 3.51 0.01 1
+      vertex 3.6 0.01 1
+    endloop
+  endfacet
+  facet normal 0 1 0
+    outer loop
+      vertex 3.51 0.01 0.01
+      vertex 3.6 0.01 1
+      vertex 3.6 0.01 0.01
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 3.51 3.3 0.01
+      vertex 3.6 3.3 0.01
+      vertex 3.6 3.3 1
+    endloop
+  endfacet
+  facet normal 0 -1 0
+    outer loop
+      vertex 3.51 3.3 0.01
+      vertex 3.6 3.3 1
+      vertex 3.51 3.3 1
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex 3.51 0.01 0.01
+      vertex 3.6 0.01 0.01
+      vertex 3.6 3.3 0.01
+    endloop
+  endfacet
+  facet normal 0 0 1
+    outer loop
+      vertex 3.51 0.01 0.01
+      vertex 3.6 3.3 0.01
+      vertex 3.51 3.3 0.01
+    endloop
+  endfacet
+  facet normal 0 0 -1
+    outer loop
+      vertex 3.51 0.01 1
+      vertex 3.51 3.3 1
+      vertex 3.6 3.3 1
+    endloop
+  endfacet
+  facet normal 0 0 -1
+    outer loop
+      vertex 3.51 0.01 1
+      vertex 3.6 3.3 1
+      vertex 3.6 0.01 1
+    endloop
+  endfacet
+endsolid dam

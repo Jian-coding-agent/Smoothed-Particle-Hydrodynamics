@@ -39,3 +39,24 @@ _aw_build/
 _runs/
 _local/*
 !_local/CUDA_REPORT_4090.md
+
+# One-off renders and downloads kept in the repo root
+/*.mp4
+/*.png
+/*.dat
+/*.rar
+/*.exe
+/水动力仿真粒子/
+
+# Per-configuration build trees and staged distributions
+cuda/build*/
+cpu/build*/
+tools/preprocessor/build/
+dist/
+threejs-video-logs/
+
+# Case output that the case scripts regenerate: particle parts, CAD, figures
+*.npz
+cases/*/geom/
+cases/*/*.png
+cases/*/figs/

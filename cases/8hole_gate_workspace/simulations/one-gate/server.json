@@ -1,0 +1,20 @@
+{
+    "account": "",
+    "env": {
+    },
+    "format": "sph-server",
+    "host": "",
+    "launcher": "direct",
+    "local_solver": "",
+    "mode": "local",
+    "name": "local",
+    "notes": "",
+    "partition": "",
+    "port": 22,
+    "solver": "cuda/build/sph_cuda.exe",
+    "solver_args": "--fp32",
+    "submit_args": "",
+    "user": "",
+    "version": 1,
+    "workdir": ""
+}

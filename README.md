@@ -152,6 +152,104 @@ accuracy on curved surfaces, and the limitations -- the particle lattice has no
 FAVOR-style area/volume fractions, so a solid boundary is a half-spacing
 staircase.
 
+CAD usually arrives as STEP rather than STL.  [`tools/step2stl.py`](tools/step2stl.py)
+converts an AP203/AP214 B-rep whose faces are planes or cylinders and whose edges
+are lines, circles or ellipses (milled and bent-sheet parts, not free-form
+surfaces):
+
+```bat
+python tools\step2stl.py part.stp --out part.stl      :: --info for statistics only
+```
+
+It refuses B_SPLINE/TORUS faces instead of approximating them, checks that every
+mesh edge is shared by exactly two triangles, and writes outward normals; the
+STEP file's own units are kept, so a millimetre part needs `"scale": 0.001` in
+the case JSON.  On the sample tooth strip (`cases/drip_microchannel/chi/`) a
+55-face B-rep becomes 2 248 triangles, watertight, 14.90 mm3 of solid inside a
+28.04 mm3 bounding box.
+
+## C++/Qt pre/postprocessor
+
+[`tools/preprocessor`](tools/preprocessor/) is a **pure C++17 / Qt 6** desktop
+workbench -- no Python is involved at build or run time.  It has a **前处理** tab
+and a **后处理** tab.  Pre-processing is organized as a **workspace**:
+
+```
+workspace/
+  workspace.json
+  geometry/geometry.json      shared domain, spacing, 3D bodies and layout
+    gate_*.stl, dam.stl     elastic bodies (sample workspace)
+  simulations/<name>/         per-case boundary conditions and initial fluid
+    simulation.json
+    server.json               compute server / SSH / launcher target
+```
+
+The GUI switches between named simulations, edits shared geometry once, previews
+fluid/elastic/rigid parts in 3D, validates the result, and writes `.sphbin` or
+text decks in a background thread.  The property inspector has a rule-based
+**智能修改几何** action that snaps boxes to the particle lattice, clamps them into
+the domain, repairs reversed/thin boxes and fits STL bounding boxes, with a
+one-step undo.  An optional **AI 修改…** skill sends the selected part/domain context
+to an OpenAI-compatible chat-completions API, accepts only a constrained JSON
+operation list, and previews the result before applying.  API URL/model/key are
+configured in the UI; the key stays in local QSettings or `SPH_LLM_API_KEY`, never
+in the workspace.  The **边界条件** card sets one opposite inlet/outlet face pair
+(velocity or flow rate, uniform or parabolic profile, fluid depth, outlet
+pressure); generation writes a `<deck>.bc.json` contract for the external
+solver, which performs the actual particle injection and deletion.  The
+Workspace card also has **运行…**: it uses Windows OpenSSH
+to select a remote folder, upload the `.sphbin` deck and an optional solver binary,
+then launch directly / via Slurm / via PBS on the current simulation's server.
+Each simulation keeps its own part roles,
+`layers`/`itype`/`rho`/`velocity`, initial fluid regions and `hsml`/`dt`; the
+domain, spacing and CAD layout stay common.  Each simulation also has its own
+`server.json` (local or SSH, workdir, local/remote solver, direct/Slurm/PBS
+launcher, env), editable from the Workspace card.  The same card's **运行…**
+dialog browses the remote directory over OpenSSH, uploads the generated `.sphbin`
+and solver, and launches it directly or through Slurm/PBS.  It needs an SSH
+key/agent and a Linux-compatible solver binary; remote results are not
+downloaded automatically.
+
+The **后处理** tab opens `result*.sphbin` (4-field CUDA results) or
+`result*.dat` (4/14-column text), plays frames, colors the point cloud by
+pressure/velocity/density/itype, edits the color range and exports the current
+view as PNG.  Large animations are loaded one frame at a time with a configurable
+display-point budget.
+
+![SPH Workbench pre-processing](tools/preprocessor/docs/preprocessor-main.png)
+
+![SPH Workbench post-processing](tools/preprocessor/docs/preprocessor-post.png)
+
+```bat
+tools\preprocessor\build.bat
+tools\preprocessor\run.bat
+```
+
+The build script uses Qt's MinGW kit (set `QTDIR` if it is not under
+`C:\Qt\6.10.1\mingw_64`), compiles the GUI, CLI and UI test, and deploys the Qt
+runtime next to the executables.  It opens
+[`cases/8hole_gate_workspace`](cases/8hole_gate_workspace/) by default, which
+contains `baseline`, `rigid_gates` and `one-gate` simulations over the same
+geometry, each with its own `server.json`.
+See [`tools/preprocessor/README.md`](tools/preprocessor/README.md) for the
+workspace schema, workflow, server fields, pre/post-processing usage, validation
+rules and limitations.  The old single-file `cases/8hole_gate.json` format remains
+readable.
+
+To jump straight to results from a terminal:
+
+```bat
+sph_preprocessor.exe --post path\to\result_dir
+```
+
+The C++ generator is a direct port of the `geom2deck.py` lattice/flood-fill
+logic.  The legacy 8-hole case still produces the same **byte-for-byte**
+`.sphbin` and 211 MB text deck as the Python tool; both the box and STL paths
+were checked.  The checked-in workspace is now a one-gate variant: its
+`baseline` deck totals 3,577,828 particles (2,194,500 fluid, 468,000 elastic,
+915,328 rigid).  `build\bin\sph_deck_cli.exe` exposes the same
+generator with `--workspace DIR [--simulation NAME]` or a legacy case JSON.
+
 ## Repository layout
 
 ```
@@ -163,9 +261,11 @@ cuda/                    CUDA port: src/, CMakeLists.txt, build.bat
 tools/
   geom2deck.py           build a deck from CAD (STL) or boxes
   test_geom2deck.py      self-test for the above
+  preprocessor/          C++17/Qt 6 pre/post workbench: workspace, 3D preview, results
 cases/
-  8hole_gate.json        the 8-hole gate case as a geometry specification
-  make_8hole_gate.py     regenerates that JSON from parameters
+  8hole_gate.json        legacy single-file 8-hole gate case
+  8hole_gate_workspace/  workspace: shared geometry (elastic STLs) + simulations + servers
+  make_8hole_gate.py     regenerates the legacy JSON from parameters
 docs/
   CUDA_PORT_ANALYSIS.md  source analysis and porting plan
   GEOMETRY_INPUT.md      geometry-driven particle placement (Chinese)
@@ -181,6 +281,7 @@ docs/
 | [`cuda/README.md`](cuda/README.md) | CUDA build, run options, diagnostics |
 | [`cuda/docs/CHECKPOINT.md`](cuda/docs/CHECKPOINT.md) | restart container, what it stores, why a result file cannot resume |
 | [`docs/GEOMETRY_INPUT.md`](docs/GEOMETRY_INPUT.md) | geometry-driven particle placement (Chinese) |
+| [`tools/preprocessor/README.md`](tools/preprocessor/README.md) | C++/Qt workbench: workspace, server, generation, post-processing and tests |
 | [`cpu/README.md`](cpu/README.md) | CPU project, build matrix, troubleshooting |
 | [`cpu/QUICKSTART.txt`](cpu/QUICKSTART.txt) | one-page CPU quick start |
 

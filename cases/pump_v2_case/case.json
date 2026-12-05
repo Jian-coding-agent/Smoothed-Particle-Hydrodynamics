@@ -1,0 +1,249 @@
+{
+  "spacing": 0.005,
+  "domain": {
+    "min": [
+      -0.65,
+      -0.005,
+      -0.3
+    ],
+    "max": [
+      0.75,
+      0.065,
+      0.5
+    ]
+  },
+  "parts": [
+    {
+      "name": "slab_back",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.65,
+            -0.005,
+            -0.3,
+            0.75,
+            0.015,
+            0.5
+          ]
+        ]
+      }
+    },
+    {
+      "name": "slab_front",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.65,
+            0.045,
+            -0.3,
+            0.75,
+            0.065,
+            0.5
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_left",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.65,
+            -0.005,
+            -0.29,
+            -0.64,
+            0.065,
+            0.48
+          ]
+        ]
+      }
+    },
+    {
+      "name": "impeller_hub",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\hub.stl",
+        "seal": 1
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_00",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_00.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_01",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_01.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_02",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_02.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_03",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_03.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_04",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_04.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_05",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_05.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_06",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_06.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_07",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_07.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "volute_ring",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\ring.stl",
+        "seal": 1
+      }
+    },
+    {
+      "name": "plinth",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.04,
+            -0.005,
+            -0.29,
+            0.32,
+            0.065,
+            -0.06
+          ]
+        ]
+      }
+    },
+    {
+      "name": "floor",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.65,
+            -0.005,
+            -0.3,
+            0.75,
+            0.065,
+            -0.29
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_right",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.74,
+            -0.005,
+            -0.29,
+            0.75,
+            0.065,
+            0.5
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ceiling",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.65,
+            -0.005,
+            0.48,
+            0.75,
+            0.065,
+            0.5
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_upstream",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.64,
+            0.015,
+            -0.29,
+            0.03,
+            0.045,
+            0.3
+          ]
+        ]
+      },
+      "velocity": [
+        0.2,
+        0.0,
+        0.0
+      ]
+    }
+  ]
+}

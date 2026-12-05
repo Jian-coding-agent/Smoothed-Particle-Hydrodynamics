@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<link rel="icon" href="data:,"/>
+<title>水动力仿真粒子 · 三维点云渲染</title>
+<style>
+  html, body { margin:0; height:100%; overflow:hidden; background:#fff;
+    font-family:"Microsoft YaHei","PingFang SC",Arial,sans-serif; color:#1d2a38; }
+  #view { display:block; width:100%; height:100%; }
+
+  .panel { position:absolute; background:rgba(255,255,255,.95); border:1px solid #d9e0e8;
+    border-radius:10px; box-shadow:0 4px 18px rgba(25,45,75,.10); }
+
+  #hud { left:16px; top:16px; width:264px; padding:12px 14px 14px; font-size:13px; }
+  #hud h1 { margin:0 0 10px; font-size:15px; font-weight:700; letter-spacing:.5px; color:#17324d; }
+  #hud .row { display:flex; justify-content:space-between; align-items:center; gap:10px; margin:5px 0; }
+  #hud .row > span:first-child { color:#5c6b7c; }
+  #hud .num { font-variant-numeric:tabular-nums; font-weight:600; color:#0f5aa0; }
+  #hud .sep { height:1px; background:#e6ecf3; margin:10px -14px; }
+
+  .ctl { display:flex; align-items:center; gap:6px; }
+  button { font:inherit; padding:5px 10px; border-radius:7px; border:1px solid #c3cfdb;
+    background:#fff; color:#1d2a38; cursor:pointer; transition:.15s; }
+  button:hover { background:#eef5fc; border-color:#86b3db; }
+  button:active { transform:translateY(1px); }
+  button.primary { background:#1f6fb2; border-color:#1f6fb2; color:#fff; }
+  button.primary:hover { background:#2480cc; }
+  button.icon { padding:4px 8px; min-width:30px; }
+  button.small { padding:4px 8px; font-size:12px; }
+
+  input[type=range] { width:100%; accent-color:#1f6fb2; }
+  select { font:inherit; padding:4px 6px; border-radius:6px; border:1px solid #c3cfdb;
+    background:#fff; color:#1d2a38; max-width:150px; }
+  label.chk { display:inline-flex; align-items:center; gap:5px; color:#5c6b7c; cursor:pointer; }
+  input[type=checkbox] { accent-color:#1f6fb2; }
+
+  #frameRow { display:flex; align-items:center; gap:8px; }
+  #frameSlider { flex:1; }
+  #frameInfo { font-variant-numeric:tabular-nums; font-weight:600; color:#0f5aa0; min-width:56px; text-align:right; }
+
+  #legend { right:16px; bottom:16px; padding:10px 12px 12px; font-size:12px; width:96px; }
+  #legendTitle { color:#3a4a5c; margin-bottom:6px; text-align:center; font-size:12px; }
+  #legendBody { display:flex; gap:8px; height:210px; }
+  #bar { width:18px; height:100%; border:1px solid #9aa7b4; border-radius:2px; }
+  #ticks { position:relative; flex:1; }
+  #ticks span { position:absolute; right:0; transform:translateY(50%); font-variant-numeric:tabular-nums;
+    color:#3a4a5c; white-space:nowrap; }
+
+  #tip { left:16px; bottom:16px; padding:7px 12px; font-size:12px; color:#5c6b7c; }
+  #tip b { color:#1f6fb2; font-weight:600; }
+
+  #stat { left:50%; bottom:16px; transform:translateX(-50%); padding:7px 14px;
+    font-size:12px; color:#5c6b7c; display:flex; align-items:baseline; gap:10px;
+    font-variant-numeric:tabular-nums; white-space:nowrap; }
+  #stat #fpsBig { font-size:15px; font-weight:700; color:#0f5aa0; }
+  #stat .dim { color:#8a97a5; }
+
+  #triad { position:absolute; right:18px; top:14px; width:150px; height:150px; pointer-events:none; }
+
+  #loading { position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+    flex-direction:column; gap:10px; background:rgba(255,255,255,.86); font-size:14px; color:#33506e; }
+  #loading .bar { width:260px; height:5px; background:#e3eaf2; border-radius:3px; overflow:hidden; }
+  #loading .bar > i { display:block; height:100%; width:0%; background:#1f6fb2; transition:width .2s; }
+  #loading .sub { font-size:12px; color:#7b8b9c; }
+  #loading.hide { display:none; }
+  #loading.hint { background:transparent; pointer-events:none; }
+  #loading.hint .bar { display:none; }
+  #loading.hint #pickBtn { pointer-events:auto; margin-top:4px; padding:7px 18px; }
+
+  #toast { position:absolute; left:50%; top:22px; transform:translateX(-50%);
+    background:rgba(30,45,62,.9); color:#fff; padding:7px 14px; border-radius:7px;
+    font-size:13px; opacity:0; transition:opacity .25s; pointer-events:none; }
+  #toast.show { opacity:1; }
+
+  #src { font-size:11px; color:#8a97a5; word-break:break-all; line-height:1.5; }
+  #fold { float:right; border:none; background:#eef3f8; color:#4a5a6a; border-radius:5px;
+    width:22px; height:20px; line-height:18px; font-size:13px; cursor:pointer; padding:0; }
+  #fold:hover { background:#dde7f1; }
+  #hud.mini > :not(h1) { display:none !important; }
+  #hud.mini { width:auto; min-width:190px; }
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+<div id="triad"></div>
+
+<div id="hud" class="panel">
+  <h1>水动力仿真粒子 · 三维点云<button id="fold" title="收起 / 展开面板">▤</button></h1>
+  <div class="row"><span>粒子数</span><span class="num" id="nPts">—</span></div>
+  <div class="row"><span>帧数</span><span class="num" id="nFrames">—</span></div>
+  <div class="row"><span>数据集</span>
+    <select id="dataSel">
+      <option value="../仿真数据/">仿真数据（10 帧）</option>
+      <option value="../仿真数据2/">仿真数据2（34 帧）</option>
+    </select>
+  </div>
+  <div class="row"><span>当前值范围</span><span class="num" id="vRange">—</span></div>
+  <div class="row"><span>渲染帧率</span><span class="num" id="fps">—</span></div>
+
+  <div class="sep"></div>
+
+  <div class="row" style="margin-bottom:8px">
+    <span>动画播放</span>
+    <div class="ctl">
+      <button class="icon" id="prev" title="上一帧">◀</button>
+      <button class="icon primary" id="play" title="播放/暂停">▶</button>
+      <button class="icon" id="next" title="下一帧">▶|</button>
+    </div>
+  </div>
+  <div id="frameRow">
+    <input type="range" id="frameSlider" min="0" max="0" value="0" step="1"/>
+    <span id="frameInfo">0 / 0</span>
+  </div>
+  <div class="row" style="margin-top:6px">
+    <span>播放速度</span>
+    <div class="ctl">
+      <select id="fpsSel">
+        <option value="2">2 帧/秒</option>
+        <option value="4">4 帧/秒</option>
+        <option value="6" selected>6 帧/秒</option>
+        <option value="10">10 帧/秒</option>
+        <option value="15">15 帧/秒</option>
+        <option value="22">22 帧/秒</option>
+      </select>
+    </div>
+  </div>
+
+  <div class="sep"></div>
+
+  <div class="row"><span>色标</span>
+    <select id="cmapSel">
+      <option value="rainbow" selected>Tecplot 彩虹</option>
+      <option value="turbo">Turbo</option>
+      <option value="jet">Jet</option>
+      <option value="viridis">Viridis</option>
+      <option value="coolwarm">Cool-Warm</option>
+      <option value="gray">灰度</option>
+    </select>
+  </div>
+  <div class="row"><span>值域</span>
+    <select id="rangeSel">
+      <option value="global">全程（10 帧）</option>
+      <option value="frame" selected>当前帧</option>
+      <option value="manual">手动</option>
+    </select>
+  </div>
+  <div class="row" id="manualRow" style="display:none">
+    <span>最小/最大</span>
+    <div class="ctl">
+      <input id="vmin" type="number" step="100" style="width:74px;font:inherit;padding:3px 5px;border:1px solid #c3cfdb;border-radius:6px"/>
+      <input id="vmax" type="number" step="100" style="width:74px;font:inherit;padding:3px 5px;border:1px solid #c3cfdb;border-radius:6px"/>
+    </div>
+  </div>
+  <div class="row"><label class="chk"><input type="checkbox" id="reverseChk"/>反转色标</label>
+    <label class="chk"><input type="checkbox" id="rotateChk" checked/>自动旋转</label>
+  </div>
+
+  <div class="sep"></div>
+
+  <div class="row"><span>点大小</span><span class="num" id="sizeVal">4.0</span></div>
+  <input type="range" id="sizeRange" min="1" max="10" step="0.1" value="4.0"/>
+
+  <div class="sep"></div>
+
+  <div class="row">
+    <button class="small" id="resetView">复位视角</button>
+    <button class="small" id="dirBtn" title="选择「仿真数据」文件夹">打开文件夹…</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button class="small" id="openBtn" style="flex:1">打开 .dat…（可多选）</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <button class="small primary" id="recBtn" style="flex:1">录制视频（WebM）</button>
+  </div>
+  <div id="src" style="margin-top:8px"></div>
+  <input id="file" type="file" accept=".dat,.txt,.csv" multiple style="display:none"/>
+  <input id="dir" type="file" webkitdirectory directory multiple style="display:none"/>
+</div>
+
+<div id="legend" class="panel">
+  <div id="legendTitle">V4</div>
+  <div id="legendBody">
+    <div id="bar"></div>
+    <div id="ticks"></div>
+  </div>
+</div>
+
+<div id="stat" class="panel">
+  <span><span id="fpsBig">—</span> <span class="dim">fps</span></span>
+  <span class="dim">|</span>
+  <span>动画 <b id="statRate">—</b> 帧/秒</span>
+  <span class="dim">|</span>
+  <span>第 <b id="statFrame">0 / 0</b> 帧</span>
+</div>
+
+<div id="tip" class="panel">
+  <b>左键</b>旋转 · <b>滚轮</b>缩放 · <b>右键</b>平移 · <b>空格</b>播放 · <b>← →</b>切帧 · <b>R</b>复位
+</div>
+
+<div id="loading">
+  <div id="loadText">正在加载数据…</div>
+  <div class="bar"><i id="loadBar"></i></div>
+  <div class="sub" id="loadSub"></div>
+  <button id="pickBtn" class="primary" style="display:none">打开数据文件夹…</button>
+</div>
+
+<div id="toast"></div>
+
+<script src="three.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

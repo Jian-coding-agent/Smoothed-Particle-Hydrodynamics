@@ -1,0 +1,575 @@
+{
+  "spacing": 0.005,
+  "domain": {
+    "min": [
+      -0.62,
+      -0.005,
+      -0.47
+    ],
+    "max": [
+      0.74,
+      0.065,
+      0.56
+    ]
+  },
+  "parts": [
+    {
+      "name": "water_A",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.585,
+            0.015,
+            -0.40499999999999997,
+            -0.16499999999999998,
+            0.045,
+            0.02
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_suction",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.16499999999999998,
+            0.015,
+            -0.22,
+            -0.03,
+            0.045,
+            -0.16
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_casing",
+      "role": "fluid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\casing_water.stl"
+      }
+    },
+    {
+      "name": "water_riser",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.07,
+            0.015,
+            -0.04,
+            0.13,
+            0.045,
+            0.22
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_discharge",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.13,
+            0.015,
+            0.16,
+            0.265,
+            0.045,
+            0.22
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_B",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.265,
+            0.015,
+            0.115,
+            0.605,
+            0.045,
+            0.2
+          ]
+        ]
+      }
+    },
+    {
+      "name": "A_floor",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.6,
+            -0.005,
+            -0.42,
+            -0.15,
+            0.065,
+            -0.40499999999999997
+          ]
+        ]
+      }
+    },
+    {
+      "name": "A_left",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.6,
+            -0.005,
+            -0.40499999999999997,
+            -0.585,
+            0.065,
+            0.06
+          ]
+        ]
+      }
+    },
+    {
+      "name": "A_right_lo",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.16499999999999998,
+            -0.005,
+            -0.40499999999999997,
+            -0.15,
+            0.065,
+            -0.4
+          ]
+        ]
+      }
+    },
+    {
+      "name": "A_right_mid",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.16499999999999998,
+            -0.005,
+            -0.34,
+            -0.15,
+            0.065,
+            -0.22
+          ]
+        ]
+      }
+    },
+    {
+      "name": "A_right_hi",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.16499999999999998,
+            -0.005,
+            -0.16,
+            -0.15,
+            0.065,
+            0.06
+          ]
+        ]
+      }
+    },
+    {
+      "name": "B_floor",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.25,
+            -0.005,
+            0.1,
+            0.62,
+            0.065,
+            0.115
+          ]
+        ]
+      }
+    },
+    {
+      "name": "B_left_lo",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.25,
+            -0.005,
+            0.115,
+            0.265,
+            0.065,
+            0.16
+          ]
+        ]
+      }
+    },
+    {
+      "name": "B_left_hi",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.25,
+            -0.005,
+            0.22,
+            0.265,
+            0.065,
+            0.52
+          ]
+        ]
+      }
+    },
+    {
+      "name": "B_right_lo",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.605,
+            -0.005,
+            0.115,
+            0.62,
+            0.065,
+            0.34
+          ]
+        ]
+      }
+    },
+    {
+      "name": "B_right_hi",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.605,
+            -0.005,
+            0.4,
+            0.62,
+            0.065,
+            0.52
+          ]
+        ]
+      }
+    },
+    {
+      "name": "suc_wall_lo",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.16499999999999998,
+            -0.005,
+            -0.235,
+            -0.03,
+            0.065,
+            -0.22
+          ]
+        ]
+      }
+    },
+    {
+      "name": "suc_wall_hi",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.16499999999999998,
+            -0.005,
+            -0.16,
+            -0.03,
+            0.065,
+            -0.14500000000000002
+          ]
+        ]
+      }
+    },
+    {
+      "name": "riser_wall_l",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.05500000000000001,
+            -0.005,
+            -0.05,
+            0.07,
+            0.065,
+            0.235
+          ]
+        ]
+      }
+    },
+    {
+      "name": "riser_wall_r",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.13,
+            -0.005,
+            -0.05,
+            0.14500000000000002,
+            0.065,
+            0.235
+          ]
+        ]
+      }
+    },
+    {
+      "name": "dis_wall_lo",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.13,
+            -0.005,
+            0.14500000000000002,
+            0.265,
+            0.065,
+            0.16
+          ]
+        ]
+      }
+    },
+    {
+      "name": "dis_wall_hi",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.13,
+            -0.005,
+            0.22,
+            0.265,
+            0.065,
+            0.235
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ovf_wall_lo",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.605,
+            -0.005,
+            0.325,
+            0.71,
+            0.065,
+            0.34
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ovf_wall_hi",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.605,
+            -0.005,
+            0.4,
+            0.71,
+            0.065,
+            0.41500000000000004
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ret_wall_l",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.635,
+            -0.005,
+            -0.41500000000000004,
+            0.65,
+            0.065,
+            0.41500000000000004
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ret_wall_r",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.71,
+            -0.005,
+            -0.41500000000000004,
+            0.725,
+            0.065,
+            0.41500000000000004
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ret_bot_lo",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.16499999999999998,
+            -0.005,
+            -0.41500000000000004,
+            0.725,
+            0.065,
+            -0.4
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ret_bot_hi",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.16499999999999998,
+            -0.005,
+            -0.34,
+            0.725,
+            0.065,
+            -0.325
+          ]
+        ]
+      }
+    },
+    {
+      "name": "impeller_hub",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\hub.stl",
+        "seal": 1
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_00",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_00.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_01",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_01.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_02",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_02.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_03",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_03.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_04",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_04.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_05",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_05.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_06",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_06.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "vane_07",
+      "role": "elastic",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_07.stl"
+      },
+      "itype": -21
+    },
+    {
+      "name": "volute_ring",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\ring.stl",
+        "seal": 1
+      }
+    }
+  ]
+}

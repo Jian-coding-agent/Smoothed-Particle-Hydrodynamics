@@ -1,0 +1,614 @@
+{
+  "spacing": 0.005,
+  "domain": {
+    "min": [
+      -0.6,
+      0.0,
+      -0.58
+    ],
+    "max": [
+      0.34,
+      0.3,
+      0.36
+    ]
+  },
+  "parts": [
+    {
+      "name": "water_lower",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.545,
+            0.035,
+            -0.445,
+            -0.195,
+            0.265,
+            -0.24
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_upper",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.125,
+            0.035,
+            0.075,
+            0.22499999999999998,
+            0.265,
+            0.16
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_suction",
+      "role": "fluid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\fluid_suction.stl"
+      }
+    },
+    {
+      "name": "water_suction_bend",
+      "role": "fluid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\fluid_suction_bend.stl"
+      }
+    },
+    {
+      "name": "water_eye",
+      "role": "fluid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\fluid_eye.stl"
+      }
+    },
+    {
+      "name": "water_discharge_bend",
+      "role": "fluid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\fluid_discharge_bend.stl"
+      }
+    },
+    {
+      "name": "water_riser",
+      "role": "fluid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\fluid_riser.stl"
+      }
+    },
+    {
+      "name": "water_elbow",
+      "role": "fluid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\fluid_elbow.stl"
+      }
+    },
+    {
+      "name": "water_out",
+      "role": "fluid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\fluid_out.stl"
+      }
+    },
+    {
+      "name": "L_floor",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.56,
+            0.02,
+            -0.46,
+            -0.18,
+            0.28,
+            -0.445
+          ]
+        ]
+      }
+    },
+    {
+      "name": "L_wall_x0",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.56,
+            0.02,
+            -0.445,
+            -0.545,
+            0.28,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "L_wall_x1a",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.195,
+            0.02,
+            -0.445,
+            -0.18,
+            0.03,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "L_wall_x1b",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.195,
+            0.12,
+            -0.445,
+            -0.18,
+            0.28,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "L_wall_x1c",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.195,
+            0.03,
+            -0.445,
+            -0.18,
+            0.12,
+            -0.40499999999999997
+          ]
+        ]
+      }
+    },
+    {
+      "name": "L_wall_x1d",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.195,
+            0.03,
+            -0.315,
+            -0.18,
+            0.12,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "L_wall_y0",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.545,
+            0.02,
+            -0.445,
+            -0.195,
+            0.035,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "L_wall_y1",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.545,
+            0.265,
+            -0.445,
+            -0.195,
+            0.28,
+            0.0
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_floor_a",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.14,
+            0.02,
+            0.06,
+            0.045,
+            0.28,
+            0.075
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_floor_b",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.14500000000000002,
+            0.02,
+            0.06,
+            0.24,
+            0.28,
+            0.075
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_floor_c",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.045,
+            0.02,
+            0.06,
+            0.14500000000000002,
+            0.15000000000000002,
+            0.075
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_floor_d",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.045,
+            0.25,
+            0.06,
+            0.14500000000000002,
+            0.28,
+            0.075
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_wall_x0a",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.14,
+            0.02,
+            0.075,
+            -0.125,
+            0.086,
+            0.32
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_wall_x0b",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.14,
+            0.154,
+            0.075,
+            -0.125,
+            0.28,
+            0.32
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_wall_x0c",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.14,
+            0.086,
+            0.075,
+            -0.125,
+            0.154,
+            0.23000000000000004
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_wall_x0d",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.14,
+            0.086,
+            0.33,
+            -0.125,
+            0.154,
+            0.32
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_wall_x1",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.22499999999999998,
+            0.02,
+            0.075,
+            0.24,
+            0.28,
+            0.32
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_wall_y0",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.125,
+            0.02,
+            0.075,
+            0.22499999999999998,
+            0.035,
+            0.32
+          ]
+        ]
+      }
+    },
+    {
+      "name": "U_wall_y1",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.125,
+            0.265,
+            0.075,
+            0.22499999999999998,
+            0.28,
+            0.32
+          ]
+        ]
+      }
+    },
+    {
+      "name": "pipe_suction",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\pipe_suction.stl",
+        "seal": 1
+      }
+    },
+    {
+      "name": "pipe_suction_bend",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\pipe_suction_bend.stl",
+        "seal": 1
+      }
+    },
+    {
+      "name": "pipe_suction_flange",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\pipe_suction_flange.stl"
+      }
+    },
+    {
+      "name": "pipe_discharge_bend",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\pipe_discharge_bend.stl",
+        "seal": 1
+      }
+    },
+    {
+      "name": "pipe_riser",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\pipe_riser.stl",
+        "seal": 1
+      }
+    },
+    {
+      "name": "pipe_elbow",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\pipe_elbow.stl",
+        "seal": 1
+      }
+    },
+    {
+      "name": "pipe_out",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\pipe_out.stl",
+        "seal": 1
+      }
+    },
+    {
+      "name": "pipe_return",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\pipe_return.stl"
+      }
+    },
+    {
+      "name": "pipe_riser_flange",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\pipe_riser_flange.stl"
+      }
+    },
+    {
+      "name": "volute_wall",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\volute_wall.stl"
+      }
+    },
+    {
+      "name": "casing_cap_back",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\casing_cap_back.stl"
+      }
+    },
+    {
+      "name": "impeller_hub",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\hub.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "impeller_front",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\impeller_front.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "impeller_back",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\impeller_back.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "impeller_nut",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\impeller_nut.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "vane_00",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_00.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "vane_01",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_01.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "vane_02",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_02.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "vane_03",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_03.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "vane_04",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_04.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "vane_05",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\vane_05.stl"
+      },
+      "itype": -3
+    }
+  ]
+}

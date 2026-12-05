@@ -1,0 +1,429 @@
+{
+  "spacing": 0.005,
+  "domain": {
+    "min": [
+      -0.3,
+      -0.005,
+      -0.3
+    ],
+    "max": [
+      0.3,
+      0.065,
+      0.3
+    ]
+  },
+  "parts": [
+    {
+      "name": "slab_back",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.3,
+            -0.005,
+            -0.3,
+            0.3,
+            0.015,
+            0.3
+          ]
+        ]
+      }
+    },
+    {
+      "name": "slab_front",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.3,
+            0.045,
+            -0.3,
+            0.3,
+            0.065,
+            0.3
+          ]
+        ]
+      }
+    },
+    {
+      "name": "rotor_hub",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.02,
+            -0.005,
+            -0.02,
+            0.02,
+            0.065,
+            0.02
+          ]
+        ]
+      },
+      "itype": -3
+    },
+    {
+      "name": "blade_0",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\blade_0.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "blade_1",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\blade_1.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "blade_2",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\blade_2.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "blade_3",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\blade_3.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "blade_4",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\blade_4.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "blade_5",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\blade_5.stl"
+      },
+      "itype": -3
+    },
+    {
+      "name": "block_top",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.26,
+            -0.005,
+            0.2,
+            0.26,
+            0.065,
+            0.26
+          ]
+        ]
+      }
+    },
+    {
+      "name": "block_bottom",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.26,
+            -0.005,
+            -0.26,
+            0.26,
+            0.065,
+            -0.2
+          ]
+        ]
+      }
+    },
+    {
+      "name": "block_left",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.26,
+            -0.005,
+            -0.2,
+            -0.2,
+            0.065,
+            0.2
+          ]
+        ]
+      }
+    },
+    {
+      "name": "block_right",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.2,
+            -0.005,
+            -0.2,
+            0.26,
+            0.065,
+            0.2
+          ]
+        ]
+      }
+    },
+    {
+      "name": "ring",
+      "role": "rigid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\ring.stl",
+        "seal": 1
+      }
+    },
+    {
+      "name": "duct_in_walls",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.03,
+            -0.005,
+            -0.26,
+            -0.015,
+            0.065,
+            -0.2
+          ],
+          [
+            0.015,
+            -0.005,
+            -0.26,
+            0.03,
+            0.065,
+            -0.2
+          ]
+        ]
+      }
+    },
+    {
+      "name": "duct_out_walls",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.03,
+            -0.005,
+            0.2,
+            -0.015,
+            0.065,
+            0.26
+          ],
+          [
+            0.015,
+            -0.005,
+            0.2,
+            0.03,
+            0.065,
+            0.26
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_left",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.3,
+            -0.005,
+            -0.3,
+            -0.285,
+            0.065,
+            0.3
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_right",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.285,
+            -0.005,
+            -0.3,
+            0.3,
+            0.065,
+            0.3
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_bottom",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.3,
+            -0.005,
+            -0.3,
+            0.3,
+            0.065,
+            -0.285
+          ]
+        ]
+      }
+    },
+    {
+      "name": "wall_top",
+      "role": "rigid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.3,
+            -0.005,
+            0.285,
+            0.3,
+            0.065,
+            0.3
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_cavity",
+      "role": "fluid",
+      "geom": {
+        "type": "stl",
+        "file": "geom\\cavity.stl",
+        "seal": 1
+      }
+    },
+    {
+      "name": "water_duct_in",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.015,
+            0.015,
+            -0.26,
+            0.015,
+            0.045,
+            -0.115
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_duct_out",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.015,
+            0.015,
+            0.115,
+            0.015,
+            0.045,
+            0.26
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_ch_left",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.285,
+            0.015,
+            -0.285,
+            -0.26,
+            0.045,
+            0.285
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_ch_right",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            0.26,
+            0.015,
+            -0.285,
+            0.285,
+            0.045,
+            0.285
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_ch_top",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.26,
+            0.015,
+            0.26,
+            0.26,
+            0.045,
+            0.285
+          ]
+        ]
+      }
+    },
+    {
+      "name": "water_ch_bot",
+      "role": "fluid",
+      "geom": {
+        "type": "boxes",
+        "boxes": [
+          [
+            -0.26,
+            0.015,
+            -0.285,
+            0.26,
+            0.045,
+            -0.26
+          ]
+        ]
+      }
+    }
+  ]
+}
