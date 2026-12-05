@@ -489,6 +489,101 @@ void sph_apply_rotor();
 // Re-copy the clamp to the current device's __device__ symbols (D1: one per
 // rank, after cudaSetDevice; each device has its own copy).
 void sph_apply_soldbox();
+// ---------------------------------------------------------------------------
+// Vacuum / vapour-cavity model (SPH_CAV; default off, and then byte-identical).
+// See review/Claude/VACUUM-2026-12-04.md (C24-C26) and the pump note.
+//
+// The default EOS (k_prepare) clamps p < 0 to 0, so the liquid cannot carry
+// tension, and every particle-free region (a void) is a free surface at the
+// EOS zero, p = 0 gauge = 1 atm: the symmetric pair term treats the missing
+// part of a kernel support as a void at -p_i.  That is right for a surface
+// open to the air and wrong for a void with no path to the air (pump eye,
+// casing, suction pipe), which is vapour at p_vap - p_atm ~ -99 kPa.  Lowering
+// the clamp alone (mode 1, or SPH_P_VAP) does not change the pressure of a
+// void; it only lets the liquid carry tension, the symmetric pair term then
+// turns attractive (tensile instability), and the clumps open micro-voids that
+// are still at 1 atm.
+//
+//   SPH_CAV=<p_cav>[,mode]  p_cav in Pa gauge (e.g. -99000).  mode 2 (default):
+//                           vapour floor + vapour void; mode 1: floor only
+//                           (for comparison: it fails, see above)
+//   SPH_CAV_RHOMIN=<rho>    density floor of a class-V particle (default
+//                           min(960, 1000 + p_cav/c0^2))
+//   SPH_CAV_DP=<Pa>         smallest pair pressure in liquid under tension
+//                           (default 1000)
+//   SPH_CAV_EVERY=<n>       steps between two classifications (default 20)
+//   SPH_CAV_REPORT=<n>      print the voxel counts and the vapour volume every
+//                           n classifications (default: only the first)
+//   SPH_CAV_DUMP=<file>     write the voxel masks at each printed report
+//   SPH_CAV_AIR=x,y,z[;x,y,z...]  points that are air even though the space
+//                           around them is closed (a tank with a lid): the
+//                           flood also starts there
+//   SPH_CAV_AIRBOX=x0,x1,y0,y1,z0,z1[;...]  (up to 8) boxes where the HEAD
+//                           model applies: every void in them is air and all
+//                           the liquid in them is class A.  Give every tank and
+//                           pool open to the atmosphere one, down to where the
+//                           pump's pipes begin: liquid in a tank cannot carry
+//                           tension, and spray there must not close off
+//                           "vapour" pockets.  Keep them clear of the pump.
+//   SPH_CAV_OCC=<n>         fluid particles a 3x3x3 voxel block must hold for
+//                           its centre voxel to count as liquid (default 9 of
+//                           the 27 of a full block, 1..27)
+//
+// Which voids are air is decided geometrically, every SPH_CAV_EVERY steps: on a
+// voxel grid (edge = hsml) the empty voxels connected to the boundary of the
+// box (or to an SPH_CAV_AIR point, or inside an SPH_CAV_AIRBOX) are air -- the
+// outside of the walls, the space above an open pool -- and every other empty
+// voxel is vapour (and inside an SPH_CAV_AIRBOX all liquid is class A).  A
+// voxel is occupied when a wall particle is in it or next
+// to it (walls seal), or when the 3x3x3 block around it holds SPH_CAV_OCC fluid
+// particles or more: liquid occupies, spray does not, so spray in an air space
+// cannot close it off into "vapour" pockets.  Check the first "[cav]" report:
+// a primed case should show almost no vapour.  A fluid particle within the
+// kernel support of air is class A, every other one is class V.
+//   EOS       class A: p = max(0, c0^2 (rho - 1000))  (HEAD)   k_prepare
+//             class V: p = max(p_cav, c0^2 (rho - 1000))
+//   momentum  HEAD pair term + (p_i + c)/rho_i sum_q V_q gradW: the truncated
+//             support is completed with a void at pressure c.  c = p_cav at a
+//             vapour void (class V, |SurFD| < 2.5); elsewhere c = -p_i (HEAD,
+//             no change), except that for class V with the liquid around p
+//             under tension c = min(-p_i, pmin - SPH_CAV_DP), so that every
+//             pair force stays repulsive.  Class A always keeps c = -p_i: the
+//             air next to it is at 0 gauge.               sph_cav_complete
+//   walls     the ghost / mirror pressure of a wall pair enters the momentum
+//             no lower than 0 for class A (no wall suction next to air) and
+//             no lower than p_cav for class V, and counts in pmin
+//   rho floor SPH_CAV_RHOMIN for class V, sph_rho_min for class A
+// Mode 2 changes nothing where the liquid is in compression, away from a
+// vapour void and with every wall ghost >= 0.  Single GPU only (the
+// classification needs the whole domain); not combined with SPH_P_VAP,
+// SPH_CAV_ALPHA or SPH_CAV_BC, which are the experiments it replaces.
+// ---------------------------------------------------------------------------
+struct SphVox
+{
+    int nx, ny, nz;          // voxels
+    double ox, oy, oz;       // origin: the neighbour grid's, less half an edge
+    double inv;              // 1 / voxel edge
+};
+struct SphAirBoxes           // SPH_CAV_AIRBOX
+{
+    int n;
+    double b[8][6];          // x0 x1 y0 y1 z0 z1
+};
+extern int sph_cav_mode;            // host copy: 0 off, 1 floor only, 2 floor + void
+void sph_set_cav(int mode, double p_cav, double rho_min, double dp);
+// Re-copy the model to the current device (D1: per rank, after cudaSetDevice).
+void sph_apply_cav();
+void sph_cav_bind(const SphVox& v, unsigned char* d_near);
+// occ and cnt must be zero on entry
+template <class Real> void launch_cav_occupy(SphPtrsT<Real> s, const SphVox& v,
+                                             unsigned char* occ, unsigned int* cnt,
+                                             int thr, cudaStream_t st);
+void launch_cav_seed(const SphVox& v, const unsigned char* occ, unsigned char* lab,
+                     const SphAirBoxes& bx, cudaStream_t st);
+void launch_cav_flood(const SphVox& v, const unsigned char* occ, unsigned char* lab,
+                      int* changed, cudaStream_t st);
+void launch_cav_near(const SphVox& v, const unsigned char* occ, const unsigned char* lab,
+                     unsigned char* near, int R, const SphAirBoxes& bx, cudaStream_t st);
 // C8: particles whose gradient-correction matrix fell back to the identity.
 // Non-zero makes the fp32 displacement form (F - I) invalid; checked at start-up.
 int gra_fallback_count();
@@ -507,6 +602,9 @@ void sph_set_nu(double nu);
 // so that a micro-scale case can run on its physical SPH_NU alone.
 void sph_set_eta(double eta_int, double eta_surf);
 void sph_set_rotor_omega(double om);
+// Angular acceleration of a prescribed rotor (SPH_ROTOR_RAMP), for the Adami
+// wall acceleration a_w = alpha (axis x r) - omega^2 r_perp.  0 at full speed.
+void sph_set_rotor_alpha(double al);
 // 1 = dynamic boundary particles for rigid walls (Crespo et al. 2007).
 void sph_set_wall_dbp(int on);
 // 1 = Adami et al. (2012) generalized wall ghost state (thin-wall alternative).

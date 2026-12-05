@@ -56,6 +56,31 @@ __device__ double sph_soldbox_y0 = 0.00;
 __device__ double sph_soldbox_y1 = 3.31;
 __device__ int    sph_soldbox_on = 1;
 
+// Vacuum / vapour-cavity model, see sph.h (SPH_CAV).  The defaults are the
+// HEAD behaviour: off.
+__device__ int    sph_cav_on     = 0;          // 0 off, 1 floor only, 2 floor + vapour void
+__device__ double sph_cav_p      = -99000.0;   // Pa gauge
+__device__ double sph_cav_rhomin = 957.03125;  // density floor of a class-V particle
+__device__ double sph_cav_dp     = 1000.0;     // tension margin, see sph_cav_complete
+// Voxel classification (k_cav_*): near[v] = 1 when voxel v is within the kernel
+// support of an empty voxel connected to the outside (air).
+__device__ SphVox         sph_vox;
+__device__ unsigned char* sph_cav_near = nullptr;
+
+// true = class V: the particle cannot see air within its kernel support, so
+// any void it borders is vapour.  false = class A (air within reach).
+__device__ __forceinline__ bool sph_cav_vapour(double x, double y, double z)
+{
+    const SphVox& v = sph_vox;
+    int ix = (int)floor((x - v.ox) * v.inv);
+    int iy = (int)floor((y - v.oy) * v.inv);
+    int iz = (int)floor((z - v.oz) * v.inv);
+    ix = ix < 0 ? 0 : (ix >= v.nx ? v.nx - 1 : ix);
+    iy = iy < 0 ? 0 : (iy >= v.ny ? v.ny - 1 : iy);
+    iz = iz < 0 ? 0 : (iz >= v.nz ? v.nz - 1 : iz);
+    return sph_cav_near[((size_t)iz * v.ny + iy) * v.nx + ix] == 0;
+}
+
 // Prescribed rotor (single-GPU path), see sph_set_rotor() below and sph.h.
 // Kept in double so the fp32 and fp64 builds rotate with the same parameters.
 // Every step k_rotor_v sets v = omega * (axis x (x - center)) for the particles
@@ -67,6 +92,11 @@ __device__ double sph_rotor_cx = 0.0, sph_rotor_cy = 0.0, sph_rotor_cz = 0.0;
 __device__ double sph_rotor_ax = 0.0, sph_rotor_ay = 0.0, sph_rotor_az = 1.0;
 __device__ double sph_rotor_om = 0.0;
 __device__ double sph_rotor_tag = -3.0;
+// angular acceleration (SPH_ROTOR_RAMP); 0 at constant speed.  The host copy
+// picks the fluid kernels: only the RAMP instantiations read it (see
+// sph_wall_accel), so a run without a spin-up runs the HEAD kernels.
+__device__ double sph_rotor_al = 0.0;
+static double sph_rotor_al_host = 0.0;
 // Physical (laminar) kinematic viscosity nu in m^2/s; 0 disables the term.
 // Added *on top of* the artificial eta term in k_pass1_fluid / _body, in the
 // same Shao & Lo (2003) Laplacian form (see the av accumulations there).
@@ -87,7 +117,7 @@ __device__ double sph_eta_surf = 1e-3;
 //     update, and the fluid-wall Riemann state uses that wall state.
 __device__ int sph_wall_dbp = 0;
 // Adami et al. (2012) generalized wall ghost state: per-fluid-particle ghost
-// pressure p_g = p_i + rho_i (g - a_w).(r_i-r_g) and ghost velocity
+// pressure p_g = p_i + rho_i (g - a_w).(r_g-r_i) and ghost velocity
 // v_g = 2 v_w - v_i.  No wall density state; this is the thin-wall alternative
 // to DBP.  Mutually exclusive with sph_wall_dbp.
 __device__ int sph_wall_adami = 0;
@@ -570,12 +600,15 @@ __device__ __forceinline__ void sph_neigh2(const SphPtrsT<Real>& s, int p,
 // ---------------------------------------------------------------------------
 // Adami 2012 wall acceleration at a boundary particle q:
 //     a_w = omega x (omega x r) = omega^2 ((axis.r) axis - r)
-// (prescribed rotor; constant omega, so no angular-acceleration term).  A
-// static wall or a constant-velocity piston returns zero.  The free-rotor mode
-// uses the initial SPH_ROTOR omega here, so Adami + SPH_ROTOR_FREE is not
-// supported (the pump/turbine use prescribed rotors).
+// (prescribed rotor).  A static wall or a constant-velocity piston returns
+// zero.  The free-rotor mode uses the initial SPH_ROTOR omega here, so Adami +
+// SPH_ROTOR_FREE is not supported (the pump/turbine use prescribed rotors).
+// RAMP: while SPH_ROTOR_RAMP spins the rotor up, a_w also has the tangential
+// term alpha (axis x r).  It is compiled only into the RAMP kernels, which
+// launch_pass1_fluid uses while alpha != 0: in the others the extra live values
+// made the 64-register fluid kernels spill (+12 % per step, measured).
 // ---------------------------------------------------------------------------
-template <class Real>
+template <class Real, bool RAMP = false>
 __device__ __forceinline__ void sph_wall_accel(const SphPtrsT<Real>& s, int q,
                                                Real& a0, Real& a1, Real& a2)
 {
@@ -591,6 +624,17 @@ __device__ __forceinline__ void sph_wall_accel(const SphPtrsT<Real>& s, int q,
     a0 = om * om * (ax * ad - rx);
     a1 = om * om * (ay * ad - ry);
     a2 = om * om * (az * ad - rz);
+    if constexpr (RAMP)
+    {
+        if (sph_rotor_al != 0.0)
+        {
+            // a spinning-up rotor (SPH_ROTOR_RAMP): + alpha (axis x r)
+            const Real al = Real(sph_rotor_al);
+            a0 += al * (ay * rz - az * ry);
+            a1 += al * (az * rx - ax * rz);
+            a2 += al * (ax * ry - ay * rx);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -652,7 +696,74 @@ __global__ void k_cavity_seed(SphPtrsT<Real> s)
 }
 
 // ---------------------------------------------------------------------------
+// The pressure of an expanded fluid particle (rho < 1000, pv = c0^2 (rho-1000)
+// < 0) under SPH_CAV: a particle that cannot see air (class V) carries tension
+// down to the vapour pressure, max(p_cav, pv); one within reach of air (class
+// A) keeps the HEAD clamp, which is the free-surface condition there (and keeps
+// spray from sticking together).  Shared by k_prepare and k_xch_fixup.
+// ---------------------------------------------------------------------------
+template <class Real>
+__device__ __forceinline__ Real sph_p_expanded(const SphPtrsT<Real>& s, int i, Real pv)
+{
+    if (!sph_cav_vapour((double)s.x[i], (double)s.x[N + i], (double)s.x[2 * N + i]))
+        return Real(0.0);
+    return sph_max(pv, Real(sph_cav_p));
+}
+
+// ---------------------------------------------------------------------------
+// SPH_CAV mode 2: the momentum of fluid particle p, after the pair loop.
+//
+// The HEAD pair term -2 V_q PM/rho_i gradW is the symmetric form; summed over a
+// truncated support it acts as if the missing part held a void at pressure
+// -p_i.  Completing the support with a void at pressure c instead adds
+//     (p_i + c)/rho_i * E,   E = sum_q V_q gradW_pq  (fluid and walls),
+// which is the same as replacing every pair pressure PM by PM - (p_i + c)/2,
+// i.e. a pair force ~ (p_q - c).  c is chosen per particle:
+//   * at a vapour void (truncated support, |SurFD| < 2.5, class V): c = p_cav,
+//     so the void pulls the liquid with p - p_cav, not with p - 0;
+//   * elsewhere, for class V, c = -p_i (HEAD, the added term is zero) unless
+//     that would make a pair attractive: with pressures down to pmin around p
+//     (fluid, and the wall ghosts as they enter the momentum), c is lowered to
+//     pmin - dp so every pair force stays repulsive (p_q - c >= dp).  That
+//     removes the tensile instability of liquid under tension without a fixed
+//     background pressure, so c is continuous through the liquid and a
+//     compressed region (pmin >= 0) runs the HEAD term exactly;
+//   * class A always keeps c = -p_i (HEAD).  Its truncated support is air at
+//     0 gauge, and its own p is clamped at >= 0: lowering c there would make
+//     the air push the surface away from liquid under tension below it, the
+//     tension would grow, and the surface would be blown off (seen on the
+//     pump's open lower tank: a small expansion wave from the suction pipe ran
+//     away to -70 kPa and spray left the domain).
+// The wall pairs enter with their ghost pressure floored at sph_cav_wall_floor:
+// 0 next to air (a wall must not pull liquid that cannot carry tension -- the
+// unbounded Adami ghost p_i + rho (g - a_w).r does, pump_v6 3.2) and p_cav for
+// liquid that can.  The floor acts on the momentum only (PM), not on the
+// continuity term, and the rotor torque sees the same floored PM.
+// ---------------------------------------------------------------------------
+template <class Real>
+__device__ __forceinline__ bool sph_cav_vapour_iface(const SphPtrsT<Real>& s, int p, bool classV)
+{
+    // SurFD = last step's SurF: known before the pair loop
+    return classV && fabs(s.SurFD[p]) < Real(2.5);
+}
+
+template <class Real>
+__device__ __forceinline__ void sph_cav_complete(bool classV, bool vap_iface, Real pi_, Real irhoi, Real pmin,
+                                                 Real e0, Real e1, Real e2,
+                                                 Real& a0, Real& a1, Real& a2)
+{
+    Real c = -pi_;
+    if (vap_iface)
+        c = Real(sph_cav_p);
+    else if (classV && pmin < Real(0.0))
+        c = sph_min(c, pmin - Real(sph_cav_dp));
+    const Real k = (pi_ + c) * irhoi;
+    a0 += k * e0; a1 += k * e1; a2 += k * e2;
+}
+
+// ---------------------------------------------------------------------------
 // step 2.0 : SurFD := SurF ; p := c0^2 (rho-1000) clamped at p_vap (0 = legacy)
+//            (SPH_CAV: at p_cav for liquid that cannot see air, sph_p_expanded)
 // ---------------------------------------------------------------------------
 template <class Real>
 __global__ void k_prepare(SphPtrsT<Real> s)
@@ -662,6 +773,8 @@ __global__ void k_prepare(SphPtrsT<Real> s)
     const Real C0 = Real(SPH_C0);
     s.SurFD[i] = s.SurF[i];
     s.p[i] = sph_pressure_eos<Real>(s.rho[i], C0);
+    if (sph_cav_on != 0 && i < s.d.ntotal && s.rho[i] < Real(1000.0))
+        s.p[i] = sph_p_expanded(s, i, C0 * C0 * (s.rho[i] - Real(1000.0)));
     // Alpha cavity marker: blend a seeded cavity particle toward p_vap.  The
     // marker is 0 in the bulk and at the open tank surface, so the blend is a
     // no-op there.
@@ -765,7 +878,7 @@ __global__ void k_finalize_wall_p(SphPtrsT<Real> s)
 //   fluid/(solid|wall) -> drhodt, dvxdt, viscos, SurF, using vecn[j]
 // (AveV is accumulated by 1.cpp but never read; it is not computed here.)
 // ---------------------------------------------------------------------------
-template <class Real>
+template <class Real, bool CAV = false, bool RAMP = false>
 __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
 {
     const int p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -786,6 +899,16 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
     const Real xp0 = s.x[p], xp1 = s.x[p + N], xp2 = s.x[p + 2 * N];
     const Real vi0 = s.vx[p], vi1 = s.vx[N + p], vi2 = s.vx[2 * N + p];
     const Real rhoi = s.rho[p], irhoi = s.irho[p], pi_ = s.p[p];
+
+    // SPH_CAV mode 2, see sph_cav_complete
+    Real ce0 = Real(0.0), ce1 = Real(0.0), ce2 = Real(0.0), cpmin = pi_, cfl = Real(0.0);
+    bool cvap = false, cV = false;
+    if constexpr (CAV)
+    {
+        cV   = sph_cav_vapour((double)xp0, (double)xp1, (double)xp2);
+        cvap = sph_cav_vapour_iface(s, p, cV);
+        cfl  = cV ? Real(sph_cav_p) : Real(0.0);
+    }
 
     Real adrho = Real(0.0), ad0 = Real(0.0), ad1 = Real(0.0), ad2 = Real(0.0);
     Real av0 = Real(0.0), av1 = Real(0.0), av2 = Real(0.0), asurf = Real(0.0);
@@ -844,7 +967,16 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
         else if (adami && s.itype[q] >= Real(-10.0))
         {
             // ---------------- Adami 2012 generalized wall ghost ---------------
-            // p_g = p_i + rho_i (g - a_w).(r_i-r_g); v_g = 2 v_w - v_i.
+            // p_g = p_i + rho_i (g - a_w).(r_g-r_i); v_g = 2 v_w - v_i.
+            // With g = (0, 0, -GRAV) and da = r_i - r_g this is
+            //     p_g = p_i + rho_i (GRAV da_z + a_w.da):
+            // the wall must accelerate the liquid next to it with a_w, so
+            // grad p = rho (g - a_w).  (The term was -a_w.da before, review
+            // C27: for a rotor, a_w = -omega^2 r_perp, so the ghost on the side
+            // away from the axis sat above p_i instead of below it, and on the
+            // axis side below instead of above -- the opposite of the gradient
+            // that keeps the water co-rotating -- by 2 rho omega^2 r |da|, up
+            // to ~15 kPa at the pump's tip for |da| = 3h.)
             // The ghost state enters the same Riemann problem; the viscous term
             // below then sees the full 2(v_i-v_w) tangential/normal difference,
             // which is what the legacy normal-only mirror was missing.
@@ -852,10 +984,10 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
             const Real day = xp1 - s.x[N + q];
             const Real daz = xp2 - s.x[2 * N + q];
             Real aw0, aw1, aw2;
-            sph_wall_accel(s, q, aw0, aw1, aw2);
+            sph_wall_accel<Real, RAMP>(s, q, aw0, aw1, aw2);
             PL   = pi_;
             PR   = pi_ + rhoi * (GRAV * daz
-                                 - (aw0 * dax + aw1 * day + aw2 * daz));
+                                 + (aw0 * dax + aw1 * day + aw2 * daz));
             rhoL = rhoi;
             rhoR = Real(1000.0) + PR * (Real(1.0) / (C0 * C0));
             sph_limit_wall_ghost(PR, rhoR);
@@ -904,7 +1036,15 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
         const Real rhoSum = rhoL + rhoR;
         const Real UM = Real(0.5) * (UL + UR)
                       + Real(0.5) * (PL - PR) * (Real(1.0) / (Real(0.5) * rhoSum * C0));
-        const Real PM = Real(0.5) * (PL + PR)
+        // SPH_CAV: a wall ghost enters the momentum no lower than cfl (see
+        // sph_cav_complete); the continuity term above keeps the raw PR
+        Real PRm = PR;
+        if constexpr (CAV)
+        {
+            if (s.itype[q] > Real(0.0)) cpmin = sph_min(cpmin, pq);
+            else { PRm = sph_max(PR, cfl); cpmin = sph_min(cpmin, PRm); }
+        }
+        const Real PM = Real(0.5) * (PL + PRm)
                       + Real(0.5) * (Real(0.5) * rhoSum) * C0 * (UL - UR)
                         * sph_min((Real(3.0) / C0) * sph_max(UL - UR, Real(0.0)), Real(1.0));
 
@@ -919,6 +1059,11 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
         adrho += -Real(2.0) * rhoi * (mq * irhoq) * (UL - UM) * wc;
         const Real c = -Real(2.0) * mq * (PM * irhoi * irhoq);
         ad0 += c * w0; ad1 += c * w1; ad2 += c * w2;
+        if constexpr (CAV)
+        {
+            const Real vq = mq * irhoq;
+            ce0 += vq * w0; ce1 += vq * w1; ce2 += vq * w2;
+        }
 
         av0 += Real(2.0) * mq * eta * S * (vi0 - vg0) * invfac;
         av1 += Real(2.0) * mq * eta * S * (vi1 - vg1) * invfac;
@@ -952,6 +1097,9 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
 
         asurf += S * mq * irhoq;
     });
+
+    if constexpr (CAV)
+        sph_cav_complete(cV, cvap, pi_, irhoi, cpmin, ce0, ce1, ce2, ad0, ad1, ad2);
 
     s.drhodt[p]   = adrho;
     s.dvxdt[p]    = ad0;
@@ -1005,7 +1153,7 @@ __global__ void k_fluid_nbr_build(SphPtrsT<Real> s)
 // USE_LIST = true : the same body over the recorded list.  The four kernels
 // that used to make the fp64 body run under a sparse lane mask are gone.
 // ---------------------------------------------------------------------------
-template <class Real, bool USE_LIST, bool SORTED = false>
+template <class Real, bool USE_LIST, bool SORTED = false, bool CAV = false, bool RAMP = false>
 __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
 {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1037,6 +1185,17 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
     const Real vi0 = s.vx[p], vi1 = s.vx[N + p], vi2 = s.vx[2 * N + p];
     const Real rhoi = s.rho[p], irhoi = s.irho[p], pi_ = s.p[p];
 
+    // SPH_CAV mode 2: the loop also gathers E = sum V_q gradW (over walls too)
+    // and the smallest pressure around p; sph_cav_complete uses them
+    Real ce0 = Real(0.0), ce1 = Real(0.0), ce2 = Real(0.0), cpmin = pi_, cfl = Real(0.0);
+    bool cvap = false, cV = false;
+    if constexpr (CAV)
+    {
+        cV   = sph_cav_vapour((double)xp0, (double)xp1, (double)xp2);
+        cvap = sph_cav_vapour_iface(s, p, cV);
+        cfl  = cV ? Real(sph_cav_p) : Real(0.0);
+    }
+
     Real adrho = Real(0.0), ad0 = Real(0.0), ad1 = Real(0.0), ad2 = Real(0.0);
     Real av0 = Real(0.0), av1 = Real(0.0), av2 = Real(0.0), asurf = Real(0.0);
 
@@ -1065,12 +1224,14 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
         }
         else if (adami_wall)
         {
-            // Adami 2012 ghost: p_g = p_i + rho_i (g - a_w).(r_i-r_g),
-            // v_g = 2 v_w - v_i.  d0..d2 are r_i-r_g.
+            // Adami 2012 ghost: p_g = p_i + rho_i (g - a_w).(r_g-r_i),
+            // v_g = 2 v_w - v_i.  d0..d2 are r_i-r_g, so with g = (0,0,-GRAV)
+            // p_g = p_i + rho_i (GRAV d2 + a_w.d) (sign of a_w fixed, see
+            // k_pass1_fluid).
             Real aw0, aw1, aw2;
-            sph_wall_accel(s, q, aw0, aw1, aw2);
+            sph_wall_accel<Real, RAMP>(s, q, aw0, aw1, aw2);
             PR    = pi_ + rhoi * (GRAV * d2
-                                  - (aw0 * d0 + aw1 * d1 + aw2 * d2));
+                                  + (aw0 * d0 + aw1 * d1 + aw2 * d2));
             rhoR  = Real(1000.0) + PR * invC02;
             sph_limit_wall_ghost(PR, rhoR);
             vg0   = Real(2.0) * s.vx[q]         - vi0;
@@ -1118,7 +1279,15 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
                              ? -(dUraw * pinv) : dUraw;     // UL - UR
         const Real ULmUM = Real(0.5) * dU - (pi_ - PR) * inv_rs * invC0;
         const Real beta  = sph_min(b3 * sph_max(dU, Real(0.0)), Real(1.0));
-        const Real PM    = Real(0.5) * (pi_ + PR) + qC0 * rhoSum * dU * beta;
+        // SPH_CAV: a wall ghost enters the momentum no lower than cfl (see
+        // sph_cav_complete); the continuity term above keeps the raw PR
+        Real PRm = PR;
+        if constexpr (CAV)
+        {
+            if (fluid) cpmin = sph_min(cpmin, PR);
+            else { PRm = sph_max(PR, cfl); cpmin = sph_min(cpmin, PRm); }
+        }
+        const Real PM    = Real(0.5) * (pi_ + PRm) + qC0 * rhoSum * dU * beta;
 
         // Diagnostic: weighted fluid-wall contact pressure (Adami/legacy only).
         if (!dbp && s.itype[q] <= Real(0.0) && s.itype[q] >= Real(-10.0))
@@ -1140,6 +1309,11 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
         adrho += Real(-2.0) * rhoi * volq * ULmUM * wc;
         const Real cg = Real(-2.0) * volq * irhoi * PM * gk;
         ad0 += cg * d0; ad1 += cg * d1; ad2 += cg * d2;
+        if constexpr (CAV)
+        {
+            const Real vg = volq * gk;
+            ce0 += vg * d0; ce1 += vg * d1; ce2 += vg * d2;
+        }
 
         const Real f = Real(2.0) * volq * eta * S * inv_v;
         av0 += f * dv0; av1 += f * dv1; av2 += f * dv2;
@@ -1196,6 +1370,9 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
     {
         sph_neigh2(s, p, xp0, xp1, xp2, pair);
     }
+
+    if constexpr (CAV)
+        sph_cav_complete(cV, cvap, pi_, irhoi, cpmin, ce0, ce1, ce2, ad0, ad1, ad2);
 
     s.drhodt[p]   = adrho;
     s.dvxdt[p]    = ad0;
@@ -1881,6 +2058,12 @@ __global__ void k_update_fluid(SphPtrsT<Real> s, int reflect_guard)
 
     const Real dt = Real(SPH_DT);
     const Real GRAV = Real(9.8);
+    // Density floor: sph_rho_min (960 unless SPH_RHO_MIN / SPH_P_VAP), and for a
+    // class-V particle under SPH_CAV the floor SPH_CAV_RHOMIN (default
+    // min(960, 1000 + p_cav/c0^2)).
+    const Real rfl = (sph_cav_on != 0 && sph_cav_vapour((double)s.x[i], (double)s.x[N + i],
+                                                        (double)s.x[2 * N + i]))
+                         ? Real(sph_cav_rhomin) : Real(sph_rho_min);
 
     Real r;
     if (sizeof(Real) < sizeof(double))
@@ -1890,12 +2073,12 @@ __global__ void k_update_fluid(SphPtrsT<Real> s, int reflect_guard)
         const Real y = dt * s.drhodt[i] - s.rhoc[i];
         r = s.rho[i] + y;
         s.rhoc[i] = (r - s.rho[i]) - y;
-        if (r < Real(sph_rho_min)) { r = Real(sph_rho_min); s.rhoc[i] = Real(0.0); }
+        if (r < rfl) { r = rfl; s.rhoc[i] = Real(0.0); }
     }
     else
     {
         r = s.rho[i] + dt * s.drhodt[i];
-        if (r < Real(sph_rho_min)) r = Real(sph_rho_min);
+        if (r < rfl) r = rfl;
     }
 
     // Dynamic alpha transport (homogeneous-mixture first moment):
@@ -2420,6 +2603,8 @@ __global__ void k_xch_fixup(SphPtrsT<Real> s, int base, int nfluid_ghost)
     {
         const Real C0 = Real(SPH_C0);
         s.p[i] = sph_pressure_eos<Real>(rho, C0);
+        if (sph_cav_on != 0 && rho < Real(1000.0))
+            s.p[i] = sph_p_expanded(s, i, C0 * C0 * (rho - Real(1000.0)));
     }
 }
 
@@ -2571,6 +2756,218 @@ void sph_apply_soldbox()
     cudaMemcpyToSymbol(sph_soldbox_y0, &sph_soldbox_y0_host, sizeof(double));
     cudaMemcpyToSymbol(sph_soldbox_y1, &sph_soldbox_y1_host, sizeof(double));
     cudaMemcpyToSymbol(sph_soldbox_on, &sph_soldbox_on_host, sizeof(int));
+}
+
+// SPH_CAV, see sph.h.  Host copy, re-applied per device like the solid clamp.
+int sph_cav_mode = 0;
+static double sph_cav_p_host = -99000.0;
+static double sph_cav_rhomin_host = 957.03125;
+static double sph_cav_dp_host = 1000.0;
+
+void sph_apply_cav()
+{
+    cudaMemcpyToSymbol(sph_cav_on,     &sph_cav_mode,        sizeof(int));
+    cudaMemcpyToSymbol(sph_cav_p,      &sph_cav_p_host,      sizeof(double));
+    cudaMemcpyToSymbol(sph_cav_rhomin, &sph_cav_rhomin_host, sizeof(double));
+    cudaMemcpyToSymbol(sph_cav_dp,     &sph_cav_dp_host,     sizeof(double));
+}
+
+void sph_set_cav(int mode, double p_cav, double rho_min, double dp)
+{
+    sph_cav_mode = (mode == 1 || mode == 2) ? mode : 0;
+    sph_cav_p_host = p_cav;
+    sph_cav_rhomin_host = rho_min;
+    sph_cav_dp_host = dp;
+    sph_apply_cav();
+}
+
+void sph_cav_bind(const SphVox& v, unsigned char* d_near)
+{
+    cudaMemcpyToSymbol(sph_vox, &v, sizeof(SphVox));
+    cudaMemcpyToSymbol(sph_cav_near, &d_near, sizeof(unsigned char*));
+}
+
+// ---------------------------------------------------------------------------
+// SPH_CAV voxel classification.  occ: a wall particle in the voxel or in one
+// of its 26 neighbours, or SPH_CAV_OCC fluid particles in the 3x3x3 block.
+// lab: empty voxels connected to the box boundary (the outside of the walls,
+// the space above an open pool, an open riser), to an SPH_CAV_AIR point or to
+// an SPH_CAV_AIRBOX = air.  near: see k_cav_near.
+// near: an air voxel within the kernel reach (a ball of R voxels, k_cav_near).
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ size_t sph_vox_id(const SphVox& v, int ix, int iy, int iz)
+{
+    return ((size_t)iz * v.ny + iy) * v.nx + ix;
+}
+
+template <class Real>
+__global__ void k_cav_occupy(SphPtrsT<Real> s, SphVox v, unsigned char* __restrict__ occ,
+                             unsigned int* __restrict__ cnt)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.d.num) return;
+    // the voxel origin is offset by half an edge, so a particle on the deck
+    // lattice sits at a voxel centre and floor() cannot round it into the
+    // neighbour
+    const int ix = (int)floor(((double)s.x[i] - v.ox) * v.inv);
+    const int iy = (int)floor(((double)s.x[N + i] - v.oy) * v.inv);
+    const int iz = (int)floor(((double)s.x[2 * N + i] - v.oz) * v.inv);
+    if (i < s.d.ntotal)
+    {
+        // fluid: counted, k_cav_fluid_occ decides (a lone spray particle must
+        // not close off the air around it)
+        if (ix >= 0 && iy >= 0 && iz >= 0 && ix < v.nx && iy < v.ny && iz < v.nz)
+            atomicAdd(cnt + sph_vox_id(v, ix, iy, iz), 1u);
+        return;
+    }
+    // walls: the 3x3x3 block, which closes the gaps between lattice points
+    for (int dz = -1; dz <= 1; ++dz)
+    {
+        const int jz = iz + dz; if (jz < 0 || jz >= v.nz) continue;
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            const int jy = iy + dy; if (jy < 0 || jy >= v.ny) continue;
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const int jx = ix + dx; if (jx < 0 || jx >= v.nx) continue;
+                occ[sph_vox_id(v, jx, jy, jz)] = 1;
+            }
+        }
+    }
+}
+
+// liquid: thr fluid particles or more in the 3x3x3 block (27 in the bulk at
+// the deck spacing, 18 in a surface layer, 9 just outside it)
+__global__ void k_cav_fluid_occ(SphVox v, const unsigned int* __restrict__ cnt,
+                                unsigned char* __restrict__ occ, int thr)
+{
+    const size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= (size_t)v.nx * v.ny * v.nz) return;
+    if (occ[id]) return;
+    const int ix = (int)(id % v.nx), iy = (int)((id / v.nx) % v.ny), iz = (int)(id / ((size_t)v.nx * v.ny));
+    unsigned int n = 0;
+    for (int dz = -1; dz <= 1; ++dz)
+    {
+        const int jz = iz + dz; if (jz < 0 || jz >= v.nz) continue;
+        for (int dy = -1; dy <= 1; ++dy)
+        {
+            const int jy = iy + dy; if (jy < 0 || jy >= v.ny) continue;
+            for (int dx = -1; dx <= 1; ++dx)
+            {
+                const int jx = ix + dx; if (jx < 0 || jx >= v.nx) continue;
+                n += cnt[sph_vox_id(v, jx, jy, jz)];
+            }
+        }
+    }
+    if (n >= (unsigned int)thr) occ[id] = 1;
+}
+
+// is the centre of voxel (ix, iy, iz) inside an SPH_CAV_AIRBOX?
+__device__ __forceinline__ bool sph_in_airbox(const SphVox& v, const SphAirBoxes& bx,
+                                              int ix, int iy, int iz)
+{
+    const double cx = v.ox + (ix + 0.5) / v.inv, cy = v.oy + (iy + 0.5) / v.inv,
+                 cz = v.oz + (iz + 0.5) / v.inv;
+    for (int b = 0; b < bx.n; ++b)
+        if (cx >= bx.b[b][0] && cx <= bx.b[b][1] && cy >= bx.b[b][2] && cy <= bx.b[b][3]
+            && cz >= bx.b[b][4] && cz <= bx.b[b][5])
+            return true;
+    return false;
+}
+
+__global__ void k_cav_seed(SphVox v, const unsigned char* __restrict__ occ,
+                           unsigned char* __restrict__ lab, SphAirBoxes bx)
+{
+    const size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= (size_t)v.nx * v.ny * v.nz) return;
+    const int ix = (int)(id % v.nx), iy = (int)((id / v.nx) % v.ny), iz = (int)(id / ((size_t)v.nx * v.ny));
+    bool air = ix == 0 || iy == 0 || iz == 0 || ix == v.nx - 1 || iy == v.ny - 1 || iz == v.nz - 1;
+    if (!air && bx.n > 0) air = sph_in_airbox(v, bx, ix, iy, iz);
+    lab[id] = (air && !occ[id]) ? 1 : 0;
+}
+
+// one relaxation sweep, in place (monotone 0 -> 1, so the races are benign)
+__global__ void k_cav_flood(SphVox v, const unsigned char* __restrict__ occ,
+                            unsigned char* lab, int* changed)
+{
+    const size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= (size_t)v.nx * v.ny * v.nz) return;
+    if (occ[id] || lab[id]) return;
+    const int ix = (int)(id % v.nx), iy = (int)((id / v.nx) % v.ny), iz = (int)(id / ((size_t)v.nx * v.ny));
+    const size_t sy = v.nx, sz = (size_t)v.nx * v.ny;
+    if ((ix > 0 && lab[id - 1]) || (ix < v.nx - 1 && lab[id + 1]) ||
+        (iy > 0 && lab[id - sy]) || (iy < v.ny - 1 && lab[id + sy]) ||
+        (iz > 0 && lab[id - sz]) || (iz < v.nz - 1 && lab[id + sz]))
+    {
+        lab[id] = 1;
+        *changed = 1;
+    }
+}
+
+// near: is there an air voxel within a ball of R voxels (Euclidean, centre to
+// centre)?  Only occupied voxels hold particles, so only they are tested; an
+// empty voxel is near when it is air itself.  A ball, not a cube: a cube of
+// half-width R reaches R*sqrt(3) along a diagonal and would see the outside air
+// through a 3-layer wall (pump casing, pipes), turning the liquid inside it
+// into class A.
+// Inside an SPH_CAV_AIRBOX every voxel is near: the liquid of a tank is class A
+// (it cannot carry tension: the class-A/class-V boundary must not run through
+// a pool, where tension pulses from the pump would meet the p >= 0 clamp and
+// the two completion rules would no longer balance).
+__global__ void k_cav_near(SphVox v, const unsigned char* __restrict__ occ,
+                           const unsigned char* __restrict__ lab,
+                           unsigned char* __restrict__ near, int R, SphAirBoxes bx)
+{
+    const size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= (size_t)v.nx * v.ny * v.nz) return;
+    if (!occ[id]) { near[id] = lab[id]; return; }
+    const int ix = (int)(id % v.nx), iy = (int)((id / v.nx) % v.ny), iz = (int)(id / ((size_t)v.nx * v.ny));
+    if (bx.n > 0 && sph_in_airbox(v, bx, ix, iy, iz)) { near[id] = 1; return; }
+    const int R2 = R * R;
+    for (int dz = -R; dz <= R; ++dz)
+    {
+        const int jz = iz + dz; if (jz < 0 || jz >= v.nz) continue;
+        for (int dy = -R; dy <= R; ++dy)
+        {
+            const int jy = iy + dy; if (jy < 0 || jy >= v.ny) continue;
+            const int r2 = dz * dz + dy * dy;
+            if (r2 > R2) continue;
+            int w = 0;
+            while ((w + 1) * (w + 1) + r2 <= R2) ++w;
+            const int x0 = ix - w < 0 ? 0 : ix - w, x1 = ix + w >= v.nx ? v.nx - 1 : ix + w;
+            const unsigned char* row = lab + ((size_t)jz * v.ny + jy) * v.nx;
+            for (int jx = x0; jx <= x1; ++jx)
+                if (row[jx]) { near[id] = 1; return; }
+        }
+    }
+    near[id] = 0;
+}
+
+static unsigned vblocks(const SphVox& v) { return (unsigned)(((size_t)v.nx * v.ny * v.nz + BLK - 1) / BLK); }
+
+template <class Real>
+void launch_cav_occupy(SphPtrsT<Real> s, const SphVox& v, unsigned char* occ, unsigned int* cnt,
+                       int thr, cudaStream_t st)
+{
+    k_cav_occupy<Real><<<nblocks(s.d.num), BLK, 0, st>>>(s, v, occ, cnt);
+    k_cav_fluid_occ<<<vblocks(v), BLK, 0, st>>>(v, cnt, occ, thr);
+}
+
+void launch_cav_seed(const SphVox& v, const unsigned char* occ, unsigned char* lab,
+                     const SphAirBoxes& bx, cudaStream_t st)
+{
+    k_cav_seed<<<vblocks(v), BLK, 0, st>>>(v, occ, lab, bx);
+}
+
+void launch_cav_flood(const SphVox& v, const unsigned char* occ, unsigned char* lab, int* changed, cudaStream_t st)
+{
+    k_cav_flood<<<vblocks(v), BLK, 0, st>>>(v, occ, lab, changed);
+}
+
+void launch_cav_near(const SphVox& v, const unsigned char* occ, const unsigned char* lab,
+                     unsigned char* near, int R, const SphAirBoxes& bx, cudaStream_t st)
+{
+    k_cav_near<<<vblocks(v), BLK, 0, st>>>(v, occ, lab, near, R, bx);
 }
 
 void sph_set_soldbox(int on, double z, double y0, double y1)
@@ -2791,12 +3188,14 @@ void launch_pass1(SphPtrsT<Real> s, cudaStream_t st)
     launch_pass1_solid(s, st);
 }
 
-template <class Real>
-void launch_pass1_fluid(SphPtrsT<Real> s, cudaStream_t st)
+// CAV = SPH_CAV mode 2 (vapour void), RAMP = a spinning-up rotor
+// (SPH_ROTOR_RAMP, alpha != 0); false/false compiles the HEAD kernels unchanged
+template <class Real, bool CAV, bool RAMP>
+static void launch_pass1_fluid_t(SphPtrsT<Real> s, cudaStream_t st)
 {
     if (!sph_fast_fluid_loop)
     {
-        k_pass1_fluid<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+        k_pass1_fluid<Real, CAV, RAMP><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
         return;
     }
     // S1: launch over the cell-sorted order.  sorted[] holds numP slots, which
@@ -2807,7 +3206,7 @@ void launch_pass1_fluid(SphPtrsT<Real> s, cudaStream_t st)
                            : sph_sorted_threads;
     if (sorted)
     {
-        k_pass1_fluid_body<Real, false, true><<<nblocks(s.d.numP), BLK, 0, st>>>(s);
+        k_pass1_fluid_body<Real, false, true, CAV, RAMP><<<nblocks(s.d.numP), BLK, 0, st>>>(s);
         return;
     }
     // P1: the list pays off only in fp64; fp32 is traversal bound and the fused
@@ -2817,14 +3216,30 @@ void launch_pass1_fluid(SphPtrsT<Real> s, cudaStream_t st)
         if (sph_use_fluid_list && s.fwidth > 0)
         {
             k_fluid_nbr_build<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
-            k_pass1_fluid_body<Real, true><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+            k_pass1_fluid_body<Real, true, false, CAV, RAMP><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
             return;
         }
-        k_pass1_fluid_body<Real, false><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+        k_pass1_fluid_body<Real, false, false, CAV, RAMP><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
     }
     else
     {
-        k_pass1_fluid_body<Real, false><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+        k_pass1_fluid_body<Real, false, false, CAV, RAMP><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+    }
+}
+
+template <class Real>
+void launch_pass1_fluid(SphPtrsT<Real> s, cudaStream_t st)
+{
+    const bool ramp = (sph_rotor_al_host != 0.0);
+    if (sph_cav_mode == 2)
+    {
+        if (ramp) launch_pass1_fluid_t<Real, true, true>(s, st);
+        else      launch_pass1_fluid_t<Real, true, false>(s, st);
+    }
+    else
+    {
+        if (ramp) launch_pass1_fluid_t<Real, false, true>(s, st);
+        else      launch_pass1_fluid_t<Real, false, false>(s, st);
     }
 }
 
@@ -2896,6 +3311,12 @@ void launch_torq_reduce(const Real* torq, int num, double* out, cudaStream_t st)
 void sph_set_rotor_omega(double om)
 {
     cudaMemcpyToSymbol(sph_rotor_om, &om, sizeof(double));
+}
+
+void sph_set_rotor_alpha(double al)
+{
+    cudaMemcpyToSymbol(sph_rotor_al, &al, sizeof(double));
+    sph_rotor_al_host = al;
 }
 
 void sph_set_nu(double nu)
@@ -3107,6 +3528,7 @@ void launch_disp_store(const unsigned long long* d_max, double* d_out, cudaStrea
     template void launch_torq_reduce<Real>(const Real*, int, double*, cudaStream_t);   \
     template void launch_constitution<Real>(SphPtrsT<Real>, cudaStream_t);              \
     template void launch_pass2<Real>(SphPtrsT<Real>, cudaStream_t);                     \
+    template void launch_cav_occupy<Real>(SphPtrsT<Real>, const SphVox&, unsigned char*, unsigned int*, int, cudaStream_t); \
     template void launch_update<Real>(SphPtrsT<Real>, cudaStream_t);                    \
     template void launch_nor_sumvecn<Real>(SphPtrsT<Real>, Real*, cudaStream_t);        \
     template void launch_nor_normalize<Real>(SphPtrsT<Real>, Real*, cudaStream_t);      \

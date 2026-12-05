@@ -75,6 +75,24 @@ static double g_rotor_omega = 0.0;    // current angular speed (free mode)
 static double g_rotor_theta = 0.0;    // accumulated angle (free mode)
 static double g_rotor_I = 0.0;        // moment of inertia about the axis
 static double g_rotor_mu = 0.0;       // bearing friction, N*m per rad/s
+// SPH_ROTOR_RAMP: a prescribed rotor spins up linearly from rest to omega over
+// this many seconds (0 = the impulsive start).  An impulsive start at 70 rad/s
+// sends rarefaction waves of order rho c0 omega R ~ 0.3 MPa through a primed
+// casing.
+static double g_rotor_ramp = 0.0;
+static int    g_rotor_al_on = 0;      // the device holds alpha != 0 (ramp running)
+// prescribed rotor: angle and speed at time t (SPH_ROTOR_RAMP aware)
+static double rotor_theta_at(double t)
+{
+    if (g_rotor_ramp <= 0.0) return g_rotor_om * t;
+    if (t <= g_rotor_ramp)   return g_rotor_om * t * t / (2.0 * g_rotor_ramp);
+    return g_rotor_om * (t - 0.5 * g_rotor_ramp);
+}
+static double rotor_omega_at(double t)
+{
+    if (g_rotor_ramp <= 0.0 || t >= g_rotor_ramp) return g_rotor_om;
+    return g_rotor_om * t / g_rotor_ramp;
+}
 
 // Optional cavitation / p_vap platform (SPH_P_VAP, SPH_RHO_MIN).  Defaults
 // reproduce the shipped p>=0 free-surface clamp and rho>=960 floor exactly.
@@ -121,10 +139,34 @@ static void rotor_advance(long long itime)
     }
     else
     {
-        g_rotor_apply_omega = g_rotor_om;
-        g_rotor_apply_theta = g_rotor_om * (double)(itime + 1) * SPH_DT;
-        g_rotor_dtheta = g_rotor_om * SPH_DT;
+        // without a ramp these are omega, omega*(itime+1)*dt and omega*dt
+        const double t0 = (double)itime * SPH_DT, t1 = (double)(itime + 1) * SPH_DT;
+        g_rotor_apply_omega = rotor_omega_at(t1);
+        g_rotor_apply_theta = rotor_theta_at(t1);
+        g_rotor_dtheta = (g_rotor_ramp > 0.0) ? rotor_theta_at(t1) - rotor_theta_at(t0)
+                                              : g_rotor_om * SPH_DT;
+        // the Adami wall acceleration needs the angular acceleration while the
+        // rotor spins up (set on the device only when it changes)
+        const int al_on = (g_rotor_ramp > 0.0 && t1 < g_rotor_ramp) ? 1 : 0;
+        if (al_on != g_rotor_al_on)
+        {
+            sph_set_rotor_alpha(al_on ? g_rotor_om / g_rotor_ramp : 0.0);
+            g_rotor_al_on = al_on;
+        }
     }
+}
+
+// SPH_ROTOR_RAMP: put on the device the omega and alpha that rotor_advance of
+// the step before would have left there, for a step that starts at time t (the
+// first step of a run, t = 0, or of a resumed one).  Without it the first step
+// would see the full speed that sph_set_rotor() stores, and a resumed spin-up
+// would not continue bit for bit.  No ramp: nothing to do (HEAD).
+static void rotor_ramp_sync(double t)
+{
+    if (g_rotor_ramp <= 0.0 || g_rotor_free) return;
+    sph_set_rotor_omega(rotor_omega_at(t));
+    g_rotor_al_on = (t < g_rotor_ramp) ? 1 : 0;
+    sph_set_rotor_alpha(g_rotor_al_on ? g_rotor_om / g_rotor_ramp : 0.0);
 }
 
 // FNV-1a over raw bytes: catches "resumed against the wrong deck".
@@ -163,6 +205,7 @@ static uint64_t sph_deck_fingerprint(const std::vector<double>& rows, int num)
         h = sph_fnv1a(h, &g_rotor_az, 8);
         h = sph_fnv1a(h, &g_rotor_om, 8);
         h = sph_fnv1a(h, &g_rotor_tag, 8);
+        if (g_rotor_ramp > 0.0) h = sph_fnv1a(h, &g_rotor_ramp, 8);
     }
     return h;
 }
@@ -288,6 +331,120 @@ struct Solver
     uint64_t deck_fp = 0;   // fingerprint of the deck's constant columns (checkpoint)
     int      nfb     = 0;   // GraCorrec fallbacks (C8), carried through a checkpoint
     long long ckpt_done = -1;   // step of the checkpoint already on disk (avoids a duplicate write)
+
+    // SPH_CAV voxel classification (see sph.h): which voids are air
+    SphVox cav_v = SphVox();
+    unsigned char* cav_occ  = nullptr;
+    unsigned char* cav_lab  = nullptr;
+    unsigned char* cav_near = nullptr;
+    unsigned int*  cav_cnt  = nullptr;   // fluid particles per voxel
+    int*  cav_changed = nullptr;
+    int   cav_occ_thr = 9;               // SPH_CAV_OCC
+    SphAirBoxes cav_boxes = SphAirBoxes();   // SPH_CAV_AIRBOX
+    int   cav_every = 20;
+    int   cav_report = 0;   // SPH_CAV_REPORT=n: print the counts every n classifications
+    long long cav_sweeps = 0, cav_calls = 0;
+    std::vector<double> cav_air;   // SPH_CAV_AIR points, x y z per point
+
+    void cav_refresh(long long itime)
+    {
+        // air within the kernel support: 3 h (h up to h0 * cap) plus the one
+        // voxel the 3x3x3 occupancy adds around a surface
+        const int R = (int)ceil(3.0 * g_h_cap - 1e-9) + 1;
+        if (cav_occ == nullptr)
+        {
+            // voxel edge = hsml over the neighbour grid's box, origin offset by
+            // half an edge (see k_cav_occupy)
+            cav_v.nx = (int)ceil(g.d.nx * g.d.cs / SPH_HSML - 1e-9) + 1;
+            cav_v.ny = (int)ceil(g.d.ny * g.d.cs / SPH_HSML - 1e-9) + 1;
+            cav_v.nz = (int)ceil(g.d.nz * g.d.cs / SPH_HSML - 1e-9) + 1;
+            cav_v.ox = g.d.gx0 - 0.5 * SPH_HSML;
+            cav_v.oy = g.d.gy0 - 0.5 * SPH_HSML;
+            cav_v.oz = g.d.gz0 - 0.5 * SPH_HSML;
+            cav_v.inv = 1.0 / SPH_HSML;
+            const size_t nv = (size_t)cav_v.nx * cav_v.ny * cav_v.nz;
+            cav_occ  = (unsigned char*)dev_alloc(nv);
+            cav_lab  = (unsigned char*)dev_alloc(nv);
+            cav_near = (unsigned char*)dev_alloc(nv);
+            cav_cnt  = (unsigned int*)dev_alloc(nv * sizeof(unsigned int));
+            cav_changed = (int*)dev_alloc(sizeof(int));
+            sph_cav_bind(cav_v, cav_near);
+            printf("[cav] voxel grid %d x %d x %d (%.1f MB), refreshed every %d steps, "
+                   "air reach %d voxels, liquid = %d+ fluid particles per 3x3x3 block\n",
+                   cav_v.nx, cav_v.ny, cav_v.nz, 7.0 * nv / 1048576.0, cav_every, R, cav_occ_thr);
+            for (int b = 0; b < cav_boxes.n; ++b)
+                printf("[cav] air box %d: x [%g, %g]  y [%g, %g]  z [%g, %g]\n", b,
+                       cav_boxes.b[b][0], cav_boxes.b[b][1], cav_boxes.b[b][2],
+                       cav_boxes.b[b][3], cav_boxes.b[b][4], cav_boxes.b[b][5]);
+        }
+        const size_t nv = (size_t)cav_v.nx * cav_v.ny * cav_v.nz;
+        CUDA_CHECK(cudaMemsetAsync(cav_occ, 0, nv, 0));
+        CUDA_CHECK(cudaMemsetAsync(cav_cnt, 0, nv * sizeof(unsigned int), 0));
+        launch_cav_occupy(g, cav_v, cav_occ, cav_cnt, cav_occ_thr, 0);
+        launch_cav_seed(cav_v, cav_occ, cav_lab, cav_boxes, 0);
+        for (size_t a = 0; a + 2 < cav_air.size(); a += 3)
+        {
+            const int ix = (int)floor((cav_air[a] - cav_v.ox) * cav_v.inv);
+            const int iy = (int)floor((cav_air[a + 1] - cav_v.oy) * cav_v.inv);
+            const int iz = (int)floor((cav_air[a + 2] - cav_v.oz) * cav_v.inv);
+            bool ok = ix >= 0 && iy >= 0 && iz >= 0 && ix < cav_v.nx && iy < cav_v.ny && iz < cav_v.nz;
+            if (ok)
+            {
+                const size_t id = ((size_t)iz * cav_v.ny + iy) * cav_v.nx + ix;
+                unsigned char o = 0;
+                CUDA_CHECK(cudaMemcpy(&o, cav_occ + id, 1, cudaMemcpyDeviceToHost));
+                const unsigned char one = 1;
+                if (!o) CUDA_CHECK(cudaMemcpy(cav_lab + id, &one, 1, cudaMemcpyHostToDevice));
+                ok = !o;
+            }
+            if (!ok && cav_calls == 0)
+                printf("[cav] warning: SPH_CAV_AIR point (%g, %g, %g) is outside the grid or "
+                       "next to a particle; it seeds nothing while it is\n",
+                       cav_air[a], cav_air[a + 1], cav_air[a + 2]);
+        }
+        for (;;)
+        {
+            CUDA_CHECK(cudaMemsetAsync(cav_changed, 0, sizeof(int), 0));
+            for (int k = 0; k < 16; ++k) launch_cav_flood(cav_v, cav_occ, cav_lab, cav_changed, 0);
+            cav_sweeps += 16;
+            int ch = 0;
+            CUDA_CHECK(cudaMemcpy(&ch, cav_changed, sizeof(int), cudaMemcpyDeviceToHost));
+            if (!ch) break;
+        }
+        launch_cav_near(cav_v, cav_occ, cav_lab, cav_near, R, cav_boxes, 0);
+        if (cav_calls == 0 || (cav_report > 0 && cav_calls % cav_report == 0))
+        {
+            std::vector<unsigned char> o(nv), l(nv), n(nv);
+            CUDA_CHECK(cudaMemcpy(o.data(), cav_occ, nv, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(l.data(), cav_lab, nv, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(n.data(), cav_near, nv, cudaMemcpyDeviceToHost));
+            size_t no = 0, na = 0, nvap = 0, nn = 0;
+            for (size_t k = 0; k < nv; ++k)
+            {
+                no += o[k]; na += l[k]; nn += n[k];
+                nvap += (!o[k] && !l[k]);
+            }
+            if (const char* fn = getenv("SPH_CAV_DUMP"))
+            {
+                if (FILE* f = fopen(fn, "wb"))
+                {
+                    fwrite(&cav_v, sizeof(SphVox), 1, f);
+                    fwrite(o.data(), 1, nv, f); fwrite(l.data(), 1, nv, f); fwrite(n.data(), 1, nv, f);
+                    fclose(f);
+                }
+            }
+            // vapour = empty voxels with no path to the air: cavities, plus the
+            // inside of any closed hollow wall (a constant offset)
+            printf("[cav] step %lld: voxels %zu occupied, %zu air, %zu vapour (%.4g L), "
+                   "%zu class A (air within reach, or in an air box); %lld flood sweeps so far\n", itime, no, na, nvap,
+                   1000.0 * nvap * SPH_HSML * SPH_HSML * SPH_HSML, nn, cav_sweeps);
+            if (cav_calls == 0 && na == 0)
+                printf("[cav] warning: no air found -- every void is vapour at p_cav.  If the "
+                       "case has an air space closed off from the box boundary, name a point "
+                       "in it with SPH_CAV_AIR=x,y,z\n");
+        }
+        ++cav_calls;
+    }
 
     // ---------------- allocation ----------------
     void* dev_alloc(size_t bytes)
@@ -999,6 +1156,7 @@ struct Solver
     {
         const bool dump = (dump_step && itime == dump_at);
 
+        if (sph_cav_mode && (cav_calls == 0 || itime % cav_every == 0)) cav_refresh(itime);
         launch_prepare(g, 0);
 
         CUDA_CHECK(cudaMemsetAsync(g.cellCur, 0, (size_t)(g.d.ncell + 1) * sizeof(int), 0));
@@ -3418,6 +3576,7 @@ static void rank_main(Job<Real>* Jp, int r)
     // Each device has its own copy of the __device__ clamp symbols.
     sph_apply_soldbox();
     apply_cavitation();
+    sph_apply_cav();
 
     // exchange buffers and both halves of the lists, once
     build_send_lists(J, R);
@@ -3968,6 +4127,56 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
     Solver<Real> S;
     S.dump_step = (getenv("SPH_DUMPSTEP") != nullptr);
     if (const char* e = getenv("SPH_DUMP_AT")) S.dump_at = atoll(e);
+    if (const char* e = getenv("SPH_CAV_EVERY")) { const int k = atoi(e); if (k > 0) S.cav_every = k; }
+    if (const char* e = getenv("SPH_CAV_REPORT")) { const int k = atoi(e); S.cav_report = k > 0 ? k : 1; }
+    if (const char* e = getenv("SPH_CAV_AIR"))
+    {
+        // "x,y,z;x,y,z;..."
+        for (const char* q = e; *q;)
+        {
+            double a, b, cc;
+            if (sscanf(q, "%lf,%lf,%lf", &a, &b, &cc) != 3)
+            {
+                fprintf(stderr, "SPH_CAV_AIR expects x,y,z[;x,y,z...]\n");
+                return 2;
+            }
+            S.cav_air.push_back(a); S.cav_air.push_back(b); S.cav_air.push_back(cc);
+            q = strchr(q, ';');
+            if (!q) break;
+            ++q;
+        }
+    }
+    if (const char* e = getenv("SPH_CAV_OCC"))
+    {
+        const int k = atoi(e);
+        if (k < 1 || k > 27)
+        {
+            fprintf(stderr, "SPH_CAV_OCC must be 1..27 (fluid particles in a 3x3x3 voxel block)\n");
+            return 2;
+        }
+        S.cav_occ_thr = k;
+    }
+    if (const char* e = getenv("SPH_CAV_AIRBOX"))
+    {
+        // "x0,x1,y0,y1,z0,z1;..."
+        for (const char* q = e; *q;)
+        {
+            double b[6];
+            if (S.cav_boxes.n >= 8 ||
+                sscanf(q, "%lf,%lf,%lf,%lf,%lf,%lf", b, b + 1, b + 2, b + 3, b + 4, b + 5) != 6 ||
+                !(b[0] < b[1] && b[2] < b[3] && b[4] < b[5]))
+            {
+                fprintf(stderr, "SPH_CAV_AIRBOX expects x0,x1,y0,y1,z0,z1[;...] with x0<x1, "
+                                "y0<y1, z0<z1 (at most 8 boxes)\n");
+                return 2;
+            }
+            for (int k = 0; k < 6; ++k) S.cav_boxes.b[S.cav_boxes.n][k] = b[k];
+            ++S.cav_boxes.n;
+            q = strchr(q, ';');
+            if (!q) break;
+            ++q;
+        }
+    }
     S.dump_a    = (getenv("SPH_DUMPA") != nullptr);
 
     auto t0 = std::chrono::steady_clock::now();
@@ -3994,7 +4203,8 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
             // rebuild the t = 0 reference normals for k_rotor_v (the first
             // step's pass1 still uses the checkpoint's own vecn, which
             // matches the restored positions)
-            launch_rotor_unrotate(S.g, Real(g_rotor_om * (double)done * SPH_DT), 0);
+            launch_rotor_unrotate(S.g, Real(rotor_theta_at((double)done * SPH_DT)), 0);
+            rotor_ramp_sync((double)done * SPH_DT);
             CUDA_CHECK(cudaDeviceSynchronize());
         }
         if (getenv("SPH_LOADA"))
@@ -4176,8 +4386,8 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
                     printf("[rotor] omega=%.4f rad/s  mean torque=%.4f N.m  power=%.4f W\n",
                            g_rotor_omega, tq, tq * g_rotor_omega);
                 else
-                    printf("[rotor] mean torque=%.4f N.m  power=%.4f W\n",
-                           tq, tq * g_rotor_om);
+                    printf("[rotor] mean torque=%.4f N.m  power=%.4f W  omega=%.3f rad/s\n",
+                           tq, tq * g_rotor_apply_omega, g_rotor_apply_omega);
             }
             if (steptime && itime > 0 && !profile)   // profile mode prints [profwin] instead
             {
@@ -4189,6 +4399,7 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
         if (profile)
         {
             CUDA_CHECK(cudaEventRecord(ev[0], 0));
+            if (sph_cav_mode && (S.cav_calls == 0 || itime % S.cav_every == 0)) S.cav_refresh(itime);
             launch_prepare(S.g, 0);
             CUDA_CHECK(cudaEventRecord(ev[1], 0));
         CUDA_CHECK(cudaMemsetAsync(S.g.cellCur, 0, (size_t)(S.g.d.ncell + 1) * sizeof(int), 0));
@@ -4272,7 +4483,7 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
                            g_rotor_torque * g_rotor_omega);
                 else
                     printf("[rotor] step %lld: torque=%.4f N.m  power=%.4f W\n",
-                           itime, g_rotor_torque, g_rotor_torque * g_rotor_om);
+                           itime, g_rotor_torque, g_rotor_torque * g_rotor_apply_omega);
             }
         }
     }
@@ -4556,6 +4767,67 @@ int main(int argc, char** argv)
         else     printf("[soldbox] solid wall clamp OFF\n");
     }
 
+    {
+        // vacuum / vapour-cavity model, see sph.h.  Off unless SPH_CAV is set.
+        int mode = 0;
+        double pcav = -99000.0;
+        if (const char* e = getenv("SPH_CAV"))
+        {
+            if (strcmp(e, "off") != 0 && strcmp(e, "0") != 0)
+            {
+                int m = 2;
+                const int n = sscanf(e, "%lf,%d", &pcav, &m);
+                if (n < 1 || pcav >= 0.0 || (m != 1 && m != 2))
+                {
+                    fprintf(stderr, "SPH_CAV expects \"p_cav[,mode]\" with p_cav < 0 Pa gauge "
+                                    "(e.g. -99000) and mode 1 (floor only) or 2 (floor + vapour void)\n");
+                    return 2;
+                }
+                mode = m;
+            }
+        }
+        // default: where the EOS reaches p_cav, but never above the HEAD floor
+        double rmin = std::min(960.0, 1000.0 + pcav / (SPH_C0 * SPH_C0));
+        if (const char* e = getenv("SPH_CAV_RHOMIN"))
+        {
+            rmin = atof(e);
+            if (!(rmin > 0.0 && rmin <= 1000.0 + pcav / (SPH_C0 * SPH_C0)))
+            {
+                fprintf(stderr, "SPH_CAV_RHOMIN must be in (0, %.3f]: at or below the density "
+                                "where the EOS reaches p_cav\n", 1000.0 + pcav / (SPH_C0 * SPH_C0));
+                return 2;
+            }
+        }
+        double dp = 1000.0;
+        if (const char* e = getenv("SPH_CAV_DP"))
+        {
+            dp = atof(e);
+            if (!(dp > 0.0))
+            {
+                fprintf(stderr, "SPH_CAV_DP must be > 0 Pa (the smallest pair pressure "
+                                "in liquid under tension)\n");
+                return 2;
+            }
+        }
+        if (mode && getenv("SPH_RANKS"))
+        {
+            fprintf(stderr, "SPH_CAV is single-GPU only (the air/vapour classification "
+                            "needs the whole domain); unset SPH_RANKS\n");
+            return 2;
+        }
+        if (mode && (g_p_vap != 0.0 || g_cav_alpha || g_cav_bc || getenv("SPH_RHO_CAV")))
+        {
+            fprintf(stderr, "SPH_CAV replaces the SPH_P_VAP / SPH_CAV_ALPHA / SPH_CAV_BC / "
+                            "SPH_RHO_CAV experiments; unset those\n");
+            return 2;
+        }
+        sph_set_cav(mode, pcav, rmin, dp);
+        if (mode)
+            printf("[cav] vacuum model mode %d (%s): p_cav = %.0f Pa gauge, class-V density "
+                   "floor %.3f, tension margin %.0f Pa\n", mode,
+                   mode == 2 ? "vapour floor + vapour void" : "vapour floor only", pcav, rmin, dp);
+    }
+
     if (const char* gm = getenv("SPH_GRID_MARGIN"))
     {
         const double v = atof(gm);
@@ -4662,6 +4934,21 @@ int main(int argc, char** argv)
             sph_set_wall_adami(0);
         }
         if (const char* f = getenv("SPH_ROTOR_FREE")) g_rotor_free = (atoi(f) != 0);
+        if (const char* rr = getenv("SPH_ROTOR_RAMP"))
+        {
+            g_rotor_ramp = atof(rr);
+            if (!(g_rotor_ramp >= 0.0))
+            {
+                fprintf(stderr, "SPH_ROTOR_RAMP must be >= 0 s (got %s)\n", rr);
+                return 2;
+            }
+            if (g_rotor_ramp > 0.0 && (g_rotor_free || g_rotor_tag < -10.0))
+            {
+                fprintf(stderr, "SPH_ROTOR_RAMP is for a prescribed rigid-wall rotor "
+                                "(not SPH_ROTOR_FREE, not an elastic rotor tag < -10)\n");
+                return 2;
+            }
+        }
         if (const char* m = getenv("SPH_ROTOR_FRICTION")) g_rotor_mu = atof(m);
         if (const char* i2 = getenv("SPH_ROTOR_INERTIA")) g_rotor_I = atof(i2);
         if (g_rotor_free)
@@ -4687,6 +4974,12 @@ int main(int argc, char** argv)
                    g_rotor_cx, g_rotor_cy, g_rotor_cz,
                    g_rotor_ax, g_rotor_ay, g_rotor_az, g_rotor_om, g_rotor_tag,
                    g_rotor_free ? "  (FREE: rigid-body integration)" : "");
+            if (g_rotor_ramp > 0.0)
+            {
+                rotor_ramp_sync(0.0);
+                printf("[rotor] spin-up: 0 -> %.4f rad/s over %.4g s (SPH_ROTOR_RAMP)\n",
+                       g_rotor_om, g_rotor_ramp);
+            }
             if (g_rotor_free)
                 printf("[rotor] free: mu=%.6f N.m.s/rad  inertia=%s\n",
                        g_rotor_mu,
