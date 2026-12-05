@@ -1,0 +1,765 @@
+diff -ruN a/cuda/src/sph.h b/cuda/src/sph.h
+--- a/cuda/src/sph.h	2026-12-04 23:14:54.490609481 -0500
++++ b/cuda/src/sph.h	2026-12-04 23:14:54.494609514 -0500
+@@ -457,6 +457,72 @@
+ // Re-copy the clamp to the current device's __device__ symbols (D1: one per
+ // rank, after cudaSetDevice; each device has its own copy).
+ void sph_apply_soldbox();
++// ---------------------------------------------------------------------------
++// Vacuum / vapour-cavity model (SPH_CAV; default off, and then byte-identical).
++//
++// The default EOS (k_prepare) clamps p < 0 to 0, so the liquid cannot carry
++// tension, and every particle-free region (a void) is a free surface at the
++// EOS zero, p = 0 gauge = 1 atm.  That is right for a surface open to the air
++// and wrong for a void with no path to the air (pump eye, casing, suction
++// pipe), which is vapour at p_vap - p_atm ~ -99 kPa.  Lowering the clamp alone
++// (mode 1) does not change the pressure of a void; it only lets the liquid
++// carry tension, the symmetric pair term then turns attractive (tensile
++// instability), and the clumps open micro-voids that are still at 1 atm.
++//
++//   SPH_CAV=<p_cav>[,mode]  p_cav in Pa gauge (e.g. -99000).  mode 2 (default):
++//                           vapour floor + vapour void; mode 1: floor only
++//                           (for comparison: it fails, see above)
++//   SPH_CAV_RHOMIN=<rho>    density floor of a class-V particle (default
++//                           min(960, 1000 + p_cav/c0^2): no higher than
++//                           where the EOS reaches p_cav, nor than HEAD's 960)
++//   SPH_CAV_DP=<Pa>         smallest pair pressure in liquid under tension
++//                           (default 1000)
++//   SPH_CAV_EVERY=<n>       steps between two classifications (default 20)
++//   SPH_CAV_REPORT=<n>      print the voxel counts and the vapour volume every
++//                           n classifications (default: only the first)
++//   SPH_CAV_DUMP=<file>     write the voxel masks at each printed report
++//   SPH_CAV_AIR=x,y,z[;x,y,z...]  points that are air even though the space
++//                           around them is closed (a tank with a lid): the
++//                           flood also starts there
++//
++// Which voids are air is decided geometrically, every SPH_CAV_EVERY steps: on a
++// voxel grid (edge = hsml) the empty voxels connected to the boundary of the
++// box (or to an SPH_CAV_AIR point) are air -- the outside of the walls, the
++// space above an open pool, an open riser -- and every other empty voxel is
++// vapour.  Check the first "[cav]" report: a primed case should show almost
++// no vapour.  A fluid particle within
++// the kernel support of air is class A, every other one class V.
++//   EOS       class A: p = max(0, c0^2 (rho - 1000))  (HEAD)   k_prepare
++//             class V: p = max(p_cav, c0^2 (rho - 1000))
++//   momentum  HEAD pair term + (p_i + c)/rho_i sum_q V_q gradW: the truncated
++//             support is completed with a void at pressure c.  c = p_cav at a
++//             vapour void (class V, |SurF| < 2.5, where the wall's mirror
++//             pressure is also kept >= p_cav); elsewhere c = -p_i (HEAD,
++//             no change) unless liquid around p is under tension, then
++//             c = min(-p_i, pmin - SPH_CAV_DP) so that every pair force stays
++//             repulsive.                                  sph_cav_complete
++//   rho floor SPH_CAV_RHOMIN for class V, 960 for class A     k_update_fluid
++// Mode 2 changes nothing where the liquid is in compression and away from a
++// vapour void.  Single GPU only (the classification needs the whole domain).
++// ---------------------------------------------------------------------------
++struct SphVox
++{
++    int nx, ny, nz;          // voxels
++    double ox, oy, oz;       // origin: the neighbour grid's, less half an edge
++    double inv;              // 1 / voxel edge
++};
++extern int sph_cav_mode;            // host copy: 0 off, 1 floor only, 2 floor + void
++void sph_set_cav(int mode, double p_cav, double rho_min, double dp);
++// Re-copy the model to the current device (D1: per rank, after cudaSetDevice).
++void sph_apply_cav();
++void sph_cav_bind(const SphVox& v, unsigned char* d_near);
++template <class Real> void launch_cav_occupy(SphPtrsT<Real> s, const SphVox& v,
++                                             unsigned char* occ, cudaStream_t st);
++void launch_cav_seed(const SphVox& v, const unsigned char* occ, unsigned char* lab, cudaStream_t st);
++void launch_cav_flood(const SphVox& v, const unsigned char* occ, unsigned char* lab,
++                      int* changed, cudaStream_t st);
++void launch_cav_dilate(const SphVox& v, const unsigned char* in, unsigned char* out,
++                       int axis, int R, cudaStream_t st);
+ // C8: particles whose gradient-correction matrix fell back to the identity.
+ // Non-zero makes the fp32 displacement form (F - I) invalid; checked at start-up.
+ int gra_fallback_count();
+diff -ruN a/cuda/src/sph_host.cu b/cuda/src/sph_host.cu
+--- a/cuda/src/sph_host.cu	2026-12-04 23:14:54.490609481 -0500
++++ b/cuda/src/sph_host.cu	2026-12-04 23:14:54.494609514 -0500
+@@ -196,6 +196,112 @@
+     int      nfb     = 0;   // GraCorrec fallbacks (C8), carried through a checkpoint
+     long long ckpt_done = -1;   // step of the checkpoint already on disk (avoids a duplicate write)
+ 
++    // SPH_CAV voxel classification (see sph.h): which voids are air
++    SphVox cav_v = SphVox();
++    unsigned char* cav_occ  = nullptr;
++    unsigned char* cav_lab  = nullptr;
++    unsigned char* cav_tmp  = nullptr;
++    unsigned char* cav_near = nullptr;
++    int*  cav_changed = nullptr;
++    int   cav_every = 20;
++    int   cav_report = 0;   // SPH_CAV_REPORT=n: print the counts every n classifications
++    long long cav_sweeps = 0, cav_calls = 0;
++    std::vector<double> cav_air;   // SPH_CAV_AIR points, x y z per point
++
++    void cav_refresh(long long itime)
++    {
++        if (cav_occ == nullptr)
++        {
++            // voxel edge = hsml over the neighbour grid's box (cell edge 3*hsml),
++            // origin offset by half an edge (see k_cav_occupy)
++            cav_v.nx = 3 * g.d.nx + 1; cav_v.ny = 3 * g.d.ny + 1; cav_v.nz = 3 * g.d.nz + 1;
++            cav_v.ox = g.d.gx0 - 0.5 * SPH_HSML;
++            cav_v.oy = g.d.gy0 - 0.5 * SPH_HSML;
++            cav_v.oz = g.d.gz0 - 0.5 * SPH_HSML;
++            cav_v.inv = 1.0 / SPH_HSML;
++            const size_t nv = (size_t)cav_v.nx * cav_v.ny * cav_v.nz;
++            cav_occ  = (unsigned char*)dev_alloc(nv);
++            cav_lab  = (unsigned char*)dev_alloc(nv);
++            cav_tmp  = (unsigned char*)dev_alloc(nv);
++            cav_near = (unsigned char*)dev_alloc(nv);
++            cav_changed = (int*)dev_alloc(sizeof(int));
++            sph_cav_bind(cav_v, cav_near);
++            printf("[cav] voxel grid %d x %d x %d (%.1f MB), refreshed every %d steps\n",
++                   cav_v.nx, cav_v.ny, cav_v.nz, 4.0 * nv / 1048576.0, cav_every);
++        }
++        const size_t nv = (size_t)cav_v.nx * cav_v.ny * cav_v.nz;
++        CUDA_CHECK(cudaMemsetAsync(cav_occ, 0, nv, 0));
++        launch_cav_occupy(g, cav_v, cav_occ, 0);
++        launch_cav_seed(cav_v, cav_occ, cav_lab, 0);
++        for (size_t a = 0; a + 2 < cav_air.size(); a += 3)
++        {
++            const int ix = (int)floor((cav_air[a] - cav_v.ox) * cav_v.inv);
++            const int iy = (int)floor((cav_air[a + 1] - cav_v.oy) * cav_v.inv);
++            const int iz = (int)floor((cav_air[a + 2] - cav_v.oz) * cav_v.inv);
++            bool ok = ix >= 0 && iy >= 0 && iz >= 0 && ix < cav_v.nx && iy < cav_v.ny && iz < cav_v.nz;
++            if (ok)
++            {
++                const size_t id = ((size_t)iz * cav_v.ny + iy) * cav_v.nx + ix;
++                unsigned char o = 0;
++                CUDA_CHECK(cudaMemcpy(&o, cav_occ + id, 1, cudaMemcpyDeviceToHost));
++                const unsigned char one = 1;
++                if (!o) CUDA_CHECK(cudaMemcpy(cav_lab + id, &one, 1, cudaMemcpyHostToDevice));
++                ok = !o;
++            }
++            if (!ok && cav_calls == 0)
++                printf("[cav] warning: SPH_CAV_AIR point (%g, %g, %g) is outside the grid or "
++                       "next to a particle; it seeds nothing while it is\n",
++                       cav_air[a], cav_air[a + 1], cav_air[a + 2]);
++        }
++        for (;;)
++        {
++            CUDA_CHECK(cudaMemsetAsync(cav_changed, 0, sizeof(int), 0));
++            for (int k = 0; k < 16; ++k) launch_cav_flood(cav_v, cav_occ, cav_lab, cav_changed, 0);
++            cav_sweeps += 16;
++            int ch = 0;
++            CUDA_CHECK(cudaMemcpy(&ch, cav_changed, sizeof(int), cudaMemcpyDeviceToHost));
++            if (!ch) break;
++        }
++        // air within the kernel support: separable cube dilation.  4 voxels = the
++        // support (3 dx) plus the one voxel the 3x3x3 occupancy adds around a surface
++        launch_cav_dilate(cav_v, cav_lab, cav_tmp, 0, 4, 0);
++        launch_cav_dilate(cav_v, cav_tmp, cav_near, 1, 4, 0);
++        launch_cav_dilate(cav_v, cav_near, cav_tmp, 2, 4, 0);
++        CUDA_CHECK(cudaMemcpyAsync(cav_near, cav_tmp, nv, cudaMemcpyDeviceToDevice, 0));
++        if (cav_calls == 0 || (cav_report > 0 && cav_calls % cav_report == 0))
++        {
++            std::vector<unsigned char> o(nv), l(nv), n(nv);
++            CUDA_CHECK(cudaMemcpy(o.data(), cav_occ, nv, cudaMemcpyDeviceToHost));
++            CUDA_CHECK(cudaMemcpy(l.data(), cav_lab, nv, cudaMemcpyDeviceToHost));
++            CUDA_CHECK(cudaMemcpy(n.data(), cav_near, nv, cudaMemcpyDeviceToHost));
++            size_t no = 0, na = 0, nvap = 0, nn = 0;
++            for (size_t k = 0; k < nv; ++k)
++            {
++                no += o[k]; na += l[k]; nn += n[k];
++                nvap += (!o[k] && !l[k]);
++            }
++            if (const char* fn = getenv("SPH_CAV_DUMP"))
++            {
++                if (FILE* f = fopen(fn, "wb"))
++                {
++                    fwrite(&cav_v, sizeof(SphVox), 1, f);
++                    fwrite(o.data(), 1, nv, f); fwrite(l.data(), 1, nv, f); fwrite(n.data(), 1, nv, f);
++                    fclose(f);
++                }
++            }
++            // vapour = empty voxels with no path to the air: cavities, plus the
++            // inside of any closed hollow wall (a constant offset)
++            printf("[cav] step %lld: voxels %zu occupied, %zu air, %zu vapour (%.4g L), "
++                   "%zu within reach of air; %lld flood sweeps so far\n", itime, no, na, nvap,
++                   1000.0 * nvap * SPH_HSML * SPH_HSML * SPH_HSML, nn, cav_sweeps);
++            if (cav_calls == 0 && na == 0)
++                printf("[cav] warning: no air found -- every void is vapour at p_cav.  If the "
++                       "case has an air space closed off from the box boundary, name a point "
++                       "in it with SPH_CAV_AIR=x,y,z\n");
++        }
++        ++cav_calls;
++    }
++
+     // ---------------- allocation ----------------
+     void* dev_alloc(size_t bytes)
+     {
+@@ -827,6 +933,7 @@
+     {
+         const bool dump = (dump_step && itime == 0);
+ 
++        if (sph_cav_mode && (cav_calls == 0 || itime % cav_every == 0)) cav_refresh(itime);
+         launch_prepare(g, 0);
+ 
+         CUDA_CHECK(cudaMemsetAsync(g.cellCur, 0, (size_t)(g.d.ncell + 1) * sizeof(int), 0));
+@@ -3213,6 +3320,7 @@
+     CUDA_CHECK(cudaSetDevice(R.gpu));
+     // Each device has its own copy of the __device__ clamp symbols.
+     sph_apply_soldbox();
++    sph_apply_cav();
+ 
+     // exchange buffers and both halves of the lists, once
+     build_send_lists(J, R);
+@@ -3762,6 +3870,25 @@
+ {
+     Solver<Real> S;
+     S.dump_step = (getenv("SPH_DUMPSTEP") != nullptr);
++    if (const char* e = getenv("SPH_CAV_EVERY")) { const int k = atoi(e); if (k > 0) S.cav_every = k; }
++    if (const char* e = getenv("SPH_CAV_REPORT")) { const int k = atoi(e); S.cav_report = k > 0 ? k : 1; }
++    if (const char* e = getenv("SPH_CAV_AIR"))
++    {
++        // "x,y,z;x,y,z;..."
++        for (const char* q = e; *q;)
++        {
++            double a, b, c;
++            if (sscanf(q, "%lf,%lf,%lf", &a, &b, &c) != 3)
++            {
++                fprintf(stderr, "SPH_CAV_AIR expects x,y,z[;x,y,z...]\n");
++                return 2;
++            }
++            S.cav_air.push_back(a); S.cav_air.push_back(b); S.cav_air.push_back(c);
++            q = strchr(q, ';');
++            if (!q) break;
++            ++q;
++        }
++    }
+     S.dump_a    = (getenv("SPH_DUMPA") != nullptr);
+ 
+     auto t0 = std::chrono::steady_clock::now();
+@@ -3951,6 +4078,7 @@
+         if (profile)
+         {
+             CUDA_CHECK(cudaEventRecord(ev[0], 0));
++            if (sph_cav_mode && (S.cav_calls == 0 || itime % S.cav_every == 0)) S.cav_refresh(itime);
+             launch_prepare(S.g, 0);
+             CUDA_CHECK(cudaEventRecord(ev[1], 0));
+         CUDA_CHECK(cudaMemsetAsync(S.g.cellCur, 0, (size_t)(S.g.d.ncell + 1) * sizeof(int), 0));
+@@ -4173,6 +4301,61 @@
+         else     printf("[soldbox] solid wall clamp OFF\n");
+     }
+ 
++    {
++        // vacuum / vapour-cavity model, see sph.h.  Off unless SPH_CAV is set.
++        int mode = 0;
++        double pcav = -99000.0;
++        if (const char* e = getenv("SPH_CAV"))
++        {
++            if (strcmp(e, "off") != 0 && strcmp(e, "0") != 0)
++            {
++                int m = 2;
++                const int n = sscanf(e, "%lf,%d", &pcav, &m);
++                if (n < 1 || pcav >= 0.0 || (m != 1 && m != 2))
++                {
++                    fprintf(stderr, "SPH_CAV expects \"p_cav[,mode]\" with p_cav < 0 Pa gauge "
++                                    "(e.g. -99000) and mode 1 (floor only) or 2 (floor + vapour void)\n");
++                    return 2;
++                }
++                mode = m;
++            }
++        }
++        // default: where the EOS reaches p_cav, but never above the HEAD floor
++        double rmin = std::min(960.0, 1000.0 + pcav / (SPH_C0 * SPH_C0));
++        if (const char* e = getenv("SPH_CAV_RHOMIN"))
++        {
++            rmin = atof(e);
++            if (!(rmin > 0.0 && rmin <= 1000.0 + pcav / (SPH_C0 * SPH_C0)))
++            {
++                fprintf(stderr, "SPH_CAV_RHOMIN must be in (0, %.3f]: at or below the density "
++                                "where the EOS reaches p_cav\n", 1000.0 + pcav / (SPH_C0 * SPH_C0));
++                return 2;
++            }
++        }
++        double dp = 1000.0;
++        if (const char* e = getenv("SPH_CAV_DP"))
++        {
++            dp = atof(e);
++            if (!(dp > 0.0))
++            {
++                fprintf(stderr, "SPH_CAV_DP must be > 0 Pa (the smallest pair pressure "
++                                "in liquid under tension)\n");
++                return 2;
++            }
++        }
++        if (mode && getenv("SPH_RANKS"))
++        {
++            fprintf(stderr, "SPH_CAV is single-GPU only in this prototype (the air/vapour "
++                            "classification needs the whole domain); unset SPH_RANKS\n");
++            return 2;
++        }
++        sph_set_cav(mode, pcav, rmin, dp);
++        if (mode)
++            printf("[cav] vacuum model mode %d (%s): p_cav = %.0f Pa gauge, class-V density "
++                   "floor %.3f, tension margin %.0f Pa\n", mode,
++                   mode == 2 ? "vapour floor + vapour void" : "vapour floor only", pcav, rmin, dp);
++    }
++
+     const bool want_f32 = (prec == PREC_FP32);
+ #if !SPH_HAVE_FP32
+     if (want_f32) { fprintf(stderr, "this build has no fp32 path (SPH_ENABLE_FP32=OFF)\n"); return 2; }
+diff -ruN a/cuda/src/sph_kernels.cu b/cuda/src/sph_kernels.cu
+--- a/cuda/src/sph_kernels.cu	2026-12-04 23:14:54.490609481 -0500
++++ b/cuda/src/sph_kernels.cu	2026-12-04 23:14:54.494609514 -0500
+@@ -56,6 +56,31 @@
+ __device__ double sph_soldbox_y1 = 3.31;
+ __device__ int    sph_soldbox_on = 1;
+ 
++// Vacuum / vapour-cavity model, see sph.h (SPH_CAV).  The defaults are the
++// HEAD behaviour: off.
++__device__ int    sph_cav_on     = 0;          // 0 off, 1 floor only, 2 floor + vapour void
++__device__ double sph_cav_p      = -99000.0;   // Pa gauge
++__device__ double sph_cav_rhomin = 957.03125;  // density floor of a class-V particle
++__device__ double sph_cav_dp     = 1000.0;     // tension margin, see sph_cav_complete
++// Voxel classification (k_cav_*): near[v] = 1 when voxel v is within the kernel
++// support of an empty voxel connected to the outside (air).
++__device__ SphVox         sph_vox;
++__device__ unsigned char* sph_cav_near = nullptr;
++
++// true = class V: the particle cannot see air within its kernel support, so
++// any void it borders is vapour.  false = class A (air within reach).
++__device__ __forceinline__ bool sph_cav_vapour(double x, double y, double z)
++{
++    const SphVox& v = sph_vox;
++    int ix = (int)floor((x - v.ox) * v.inv);
++    int iy = (int)floor((y - v.oy) * v.inv);
++    int iz = (int)floor((z - v.oz) * v.inv);
++    ix = ix < 0 ? 0 : (ix >= v.nx ? v.nx - 1 : ix);
++    iy = iy < 0 ? 0 : (iy >= v.ny ? v.ny - 1 : iy);
++    iz = iz < 0 ? 0 : (iz >= v.nz ? v.nz - 1 : iz);
++    return sph_cav_near[((size_t)iz * v.ny + iy) * v.nx + ix] == 0;
++}
++
+ // A4 pre-filter: is candidate q certainly outside 3*hsml?  Compiled only for
+ // Real = double -- for Real = float the exact test below is already fp32, so a
+ // float pre-filter would just add three loads and six operations per candidate
+@@ -509,7 +534,69 @@
+     }
+ }
+ // ---------------------------------------------------------------------------
++// The pressure of an expanded fluid particle (rho < 1000, pv = c0^2 (rho-1000)
++// < 0).  HEAD: 0 -- no tension.  SPH_CAV: a particle that cannot see air
++// (class V) carries tension down to the vapour pressure, max(p_cav, pv); one
++// within reach of air (class A) keeps the HEAD clamp, which is the free-surface
++// condition there (and keeps spray from sticking together).  Shared by
++// k_prepare and k_xch_fixup.
++// ---------------------------------------------------------------------------
++template <class Real>
++__device__ __forceinline__ Real sph_p_expanded(const SphPtrsT<Real>& s, int i, Real pv)
++{
++    if (!sph_cav_on) return Real(0.0);
++    if (!sph_cav_vapour((double)s.x[i], (double)s.x[N + i], (double)s.x[2 * N + i]))
++        return Real(0.0);
++    return sph_max(pv, Real(sph_cav_p));
++}
++
++// ---------------------------------------------------------------------------
++// SPH_CAV mode 2: the momentum of fluid particle p, after the pair loop.
++//
++// The HEAD pair term -2 V_q PM/rho_i gradW is the symmetric form; summed over a
++// truncated support it acts as if the missing part held a void at pressure
++// -p_i.  Completing the support with a void at pressure c instead adds
++//     (p_i + c)/rho_i * E,   E = sum_q V_q gradW_pq  (fluid and walls),
++// which is the same as replacing every pair pressure PM by PM - (p_i + c)/2,
++// i.e. a pair force ~ (p_q - c).  c is chosen per particle:
++//   * at a vapour void (truncated support, |SurFD| < 2.5, class V): c = p_cav,
++//     so the void pulls the liquid with p - p_cav, not with p - 0.  The wall
++//     pairs of such a particle also see the wall's mirror pressure
++//     p_i - rho g (z_q - z_p) no lower than p_cav (the kernel adds that):
++//     above the interface the mirror pressure drops below the vapour's and
++//     would pull the liquid up the wall;
++//   * elsewhere c = -p_i (HEAD, the added term is zero) unless that would make
++//     a pair attractive: with fluid pressures down to pmin around p, c is
++//     lowered to pmin - dp so every pair force stays repulsive (p_q - c >= dp).
++//     That removes the tensile instability of liquid under tension without a
++//     fixed background pressure, so c is continuous through the liquid and
++//     a compressed region (pmin >= 0) runs the HEAD term exactly.
++// ---------------------------------------------------------------------------
++template <class Real>
++__device__ __forceinline__ bool sph_cav_vapour_iface(const SphPtrsT<Real>& s, int p,
++                                                     Real x0, Real x1, Real x2)
++{
++    // SurFD = last step's SurF: known before the pair loop
++    return fabs(s.SurFD[p]) < Real(2.5) && sph_cav_vapour((double)x0, (double)x1, (double)x2);
++}
++
++template <class Real>
++__device__ __forceinline__ void sph_cav_complete(bool vap_iface, Real pi_, Real irhoi, Real pmin,
++                                                 Real e0, Real e1, Real e2,
++                                                 Real& a0, Real& a1, Real& a2)
++{
++    Real c = -pi_;
++    if (vap_iface)
++        c = Real(sph_cav_p);
++    else if (pmin < Real(0.0))
++        c = sph_min(c, pmin - Real(sph_cav_dp));
++    const Real k = (pi_ + c) * irhoi;
++    a0 += k * e0; a1 += k * e1; a2 += k * e2;
++}
++
++// ---------------------------------------------------------------------------
+ // step 2.0 : SurFD := SurF ; p := c0^2 (rho-1000) clamped at 0
++//            (SPH_CAV: at p_cav for liquid that cannot see air, sph_p_expanded)
+ // ---------------------------------------------------------------------------
+ template <class Real>
+ __global__ void k_prepare(SphPtrsT<Real> s)
+@@ -519,7 +606,8 @@
+     const Real C0 = Real(SPH_C0);
+     s.SurFD[i] = s.SurF[i];
+     Real pi_ = C0 * C0 * (s.rho[i] - Real(1000.0));
+-    if (s.rho[i] < Real(1000.0)) pi_ = Real(0.0);
++    if (s.rho[i] < Real(1000.0))
++        pi_ = (i < s.d.ntotal) ? sph_p_expanded(s, i, pi_) : Real(0.0);
+     s.p[i] = pi_;
+     s.irho[i] = Real(1.0) / s.rho[i];
+ }
+@@ -530,7 +618,7 @@
+ //   fluid/(solid|wall) -> drhodt, dvxdt, viscos, SurF, using vecn[j]
+ // (AveV is accumulated by 1.cpp but never read; it is not computed here.)
+ // ---------------------------------------------------------------------------
+-template <class Real>
++template <class Real, bool CAV = false>
+ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
+ {
+     const int p = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -544,6 +632,11 @@
+     const Real vi0 = s.vx[p], vi1 = s.vx[N + p], vi2 = s.vx[2 * N + p];
+     const Real rhoi = s.rho[p], irhoi = s.irho[p], pi_ = s.p[p];
+ 
++    // SPH_CAV mode 2, see k_pass1_fluid_body
++    Real ce0 = Real(0.0), ce1 = Real(0.0), ce2 = Real(0.0), cpmin = pi_;
++    bool cvap = false;
++    if constexpr (CAV) cvap = sph_cav_vapour_iface(s, p, xp0, xp1, xp2);
++
+     Real adrho = Real(0.0), ad0 = Real(0.0), ad1 = Real(0.0), ad2 = Real(0.0);
+     Real av0 = Real(0.0), av1 = Real(0.0), av2 = Real(0.0), asurf = Real(0.0);
+ 
+@@ -613,6 +706,17 @@
+         adrho += -Real(2.0) * rhoi * (mq * irhoq) * (UL - UM) * wc;
+         const Real c = -Real(2.0) * mq * (PM * irhoi * irhoq);
+         ad0 += c * w0; ad1 += c * w1; ad2 += c * w2;
++        if constexpr (CAV)
++        {
++            const Real vq = mq * irhoq;
++            ce0 += vq * w0; ce1 += vq * w1; ce2 += vq * w2;
++            if (s.itype[q] > Real(0.0)) cpmin = sph_min(cpmin, pq);
++            else if (cvap && PR < Real(sph_cav_p))      // wall above a vapour interface
++            {
++                const Real cw = -Real(2.0) * mq * (Real(0.5) * (Real(sph_cav_p) - PR) * irhoi * irhoq);
++                ad0 += cw * w0; ad1 += cw * w1; ad2 += cw * w2;
++            }
++        }
+ 
+         av0 += Real(2.0) * mq * eta * S * (vi0 - s.vx[q]) * invfac;
+         av1 += Real(2.0) * mq * eta * S * (vi1 - s.vx[N + q]) * invfac;
+@@ -621,6 +725,9 @@
+         asurf += S * mq * irhoq;
+     });
+ 
++    if constexpr (CAV)
++        sph_cav_complete(cvap, pi_, irhoi, cpmin, ce0, ce1, ce2, ad0, ad1, ad2);
++
+     s.drhodt[p]   = adrho;
+     s.dvxdt[p]    = ad0;
+     s.dvxdt[N + p]  = ad1;
+@@ -673,7 +780,7 @@
+ // USE_LIST = true : the same body over the recorded list.  The four kernels
+ // that used to make the fp64 body run under a sparse lane mask are gone.
+ // ---------------------------------------------------------------------------
+-template <class Real, bool USE_LIST, bool SORTED = false>
++template <class Real, bool USE_LIST, bool SORTED = false, bool CAV = false>
+ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
+ {
+     const int t = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -702,6 +809,12 @@
+     const Real vi0 = s.vx[p], vi1 = s.vx[N + p], vi2 = s.vx[2 * N + p];
+     const Real rhoi = s.rho[p], irhoi = s.irho[p], pi_ = s.p[p];
+ 
++    // SPH_CAV mode 2: the loop also gathers E = sum V_q gradW (over walls too)
++    // and the smallest fluid pressure around p; sph_cav_complete uses them
++    Real ce0 = Real(0.0), ce1 = Real(0.0), ce2 = Real(0.0), cpmin = pi_;
++    bool cvap = false;
++    if constexpr (CAV) cvap = sph_cav_vapour_iface(s, p, xp0, xp1, xp2);
++
+     Real adrho = Real(0.0), ad0 = Real(0.0), ad1 = Real(0.0), ad2 = Real(0.0);
+     Real av0 = Real(0.0), av1 = Real(0.0), av2 = Real(0.0), asurf = Real(0.0);
+ 
+@@ -758,6 +871,17 @@
+         adrho += Real(-2.0) * rhoi * volq * ULmUM * wc;
+         const Real cg = Real(-2.0) * volq * irhoi * PM * gk;
+         ad0 += cg * d0; ad1 += cg * d1; ad2 += cg * d2;
++        if constexpr (CAV)
++        {
++            const Real vg = volq * gk;
++            ce0 += vg * d0; ce1 += vg * d1; ce2 += vg * d2;
++            if (fluid) cpmin = sph_min(cpmin, PR);
++            else if (cvap && PR < Real(sph_cav_p))      // wall above a vapour interface
++            {
++                const Real cw = Real(-2.0) * volq * irhoi * (Real(0.5) * (Real(sph_cav_p) - PR)) * gk;
++                ad0 += cw * d0; ad1 += cw * d1; ad2 += cw * d2;
++            }
++        }
+ 
+         const Real f = Real(2.0) * volq * eta * S * inv_v;
+         av0 += f * dv0; av1 += f * dv1; av2 += f * dv2;
+@@ -792,6 +916,9 @@
+         sph_neigh2(s, p, xp0, xp1, xp2, pair);
+     }
+ 
++    if constexpr (CAV)
++        sph_cav_complete(cvap, pi_, irhoi, cpmin, ce0, ce1, ce2, ad0, ad1, ad2);
++
+     s.drhodt[p]   = adrho;
+     s.dvxdt[p]    = ad0;
+     s.dvxdt[N + p]  = ad1;
+@@ -1471,6 +1598,14 @@
+ 
+     const Real dt = Real(SPH_DT);
+     const Real GRAV = Real(9.8);
++    // HEAD floor 960.  A class-V particle (SPH_CAV): SPH_CAV_RHOMIN (default
++    // 1000 + p_cav/c0^2, where the EOS reaches p_cav).  A lower value lets the
++    // continuity density keep tracking an expanding (cavitating) particle -- p
++    // stays at p_cav, so the forces do not change -- and recompression then
++    // restores the true particle spacing instead of leaving a sparse "foam".
++    const Real rfl = (sph_cav_on && sph_cav_vapour((double)s.x[i], (double)s.x[N + i],
++                                                   (double)s.x[2 * N + i]))
++                         ? Real(sph_cav_rhomin) : Real(960.0);
+ 
+     Real r;
+     if (sizeof(Real) < sizeof(double))
+@@ -1480,12 +1615,12 @@
+         const Real y = dt * s.drhodt[i] - s.rhoc[i];
+         r = s.rho[i] + y;
+         s.rhoc[i] = (r - s.rho[i]) - y;
+-        if (r < Real(960.0)) { r = Real(960.0); s.rhoc[i] = Real(0.0); }
++        if (r < rfl) { r = rfl; s.rhoc[i] = Real(0.0); }
+     }
+     else
+     {
+         r = s.rho[i] + dt * s.drhodt[i];
+-        if (r < Real(960.0)) r = Real(960.0);
++        if (r < rfl) r = rfl;
+     }
+     s.rho[i] = r;
+ 
+@@ -1785,7 +1920,7 @@
+     {
+         const Real C0 = Real(SPH_C0);
+         Real pv = C0 * C0 * (rho - Real(1000.0));
+-        if (rho < Real(1000.0)) pv = Real(0.0);
++        if (rho < Real(1000.0)) pv = sph_p_expanded(s, i, pv);
+         s.p[i] = pv;
+     }
+ }
+@@ -1940,6 +2075,144 @@
+     cudaMemcpyToSymbol(sph_soldbox_on, &sph_soldbox_on_host, sizeof(int));
+ }
+ 
++// SPH_CAV, see sph.h.  Host copy, re-applied per device like the solid clamp.
++int sph_cav_mode = 0;
++static double sph_cav_p_host = -99000.0;
++static double sph_cav_rhomin_host = 957.03125;
++static double sph_cav_dp_host = 1000.0;
++
++void sph_apply_cav()
++{
++    cudaMemcpyToSymbol(sph_cav_on,     &sph_cav_mode,        sizeof(int));
++    cudaMemcpyToSymbol(sph_cav_p,      &sph_cav_p_host,      sizeof(double));
++    cudaMemcpyToSymbol(sph_cav_rhomin, &sph_cav_rhomin_host, sizeof(double));
++    cudaMemcpyToSymbol(sph_cav_dp,     &sph_cav_dp_host,     sizeof(double));
++}
++
++void sph_set_cav(int mode, double p_cav, double rho_min, double dp)
++{
++    sph_cav_mode = (mode == 1 || mode == 2) ? mode : 0;
++    sph_cav_p_host = p_cav;
++    sph_cav_rhomin_host = rho_min;
++    sph_cav_dp_host = dp;
++    sph_apply_cav();
++}
++
++void sph_cav_bind(const SphVox& v, unsigned char* d_near)
++{
++    cudaMemcpyToSymbol(sph_vox, &v, sizeof(SphVox));
++    cudaMemcpyToSymbol(sph_cav_near, &d_near, sizeof(unsigned char*));
++}
++
++// ---------------------------------------------------------------------------
++// SPH_CAV voxel classification.  occ: a particle (any kind) in the voxel or in
++// one of its 26 neighbours.  lab: empty voxels connected to the box boundary
++// (the outside of the walls, the space above an open pool, an open riser) or
++// to an SPH_CAV_AIR point = air.
++// near: lab dilated by the kernel support (a cube of half-width R voxels).
++// ---------------------------------------------------------------------------
++__device__ __forceinline__ size_t sph_vox_id(const SphVox& v, int ix, int iy, int iz)
++{
++    return ((size_t)iz * v.ny + iy) * v.nx + ix;
++}
++
++template <class Real>
++__global__ void k_cav_occupy(SphPtrsT<Real> s, SphVox v, unsigned char* __restrict__ occ)
++{
++    const int i = blockIdx.x * blockDim.x + threadIdx.x;
++    if (i >= s.d.num) return;
++    // the voxel origin is offset by half an edge, so a particle on the deck
++    // lattice sits at a voxel centre and floor() cannot round it into the
++    // neighbour; the 3x3x3 block closes the gaps that particle disorder
++    // leaves, so a void has to be about 3 dx across (the kernel support) to count
++    const int ix = (int)floor(((double)s.x[i] - v.ox) * v.inv);
++    const int iy = (int)floor(((double)s.x[N + i] - v.oy) * v.inv);
++    const int iz = (int)floor(((double)s.x[2 * N + i] - v.oz) * v.inv);
++    for (int dz = -1; dz <= 1; ++dz)
++    {
++        const int jz = iz + dz; if (jz < 0 || jz >= v.nz) continue;
++        for (int dy = -1; dy <= 1; ++dy)
++        {
++            const int jy = iy + dy; if (jy < 0 || jy >= v.ny) continue;
++            for (int dx = -1; dx <= 1; ++dx)
++            {
++                const int jx = ix + dx; if (jx < 0 || jx >= v.nx) continue;
++                occ[sph_vox_id(v, jx, jy, jz)] = 1;
++            }
++        }
++    }
++}
++
++__global__ void k_cav_seed(SphVox v, const unsigned char* __restrict__ occ,
++                           unsigned char* __restrict__ lab)
++{
++    const size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
++    if (id >= (size_t)v.nx * v.ny * v.nz) return;
++    const int ix = (int)(id % v.nx), iy = (int)((id / v.nx) % v.ny), iz = (int)(id / ((size_t)v.nx * v.ny));
++    const bool edge = ix == 0 || iy == 0 || iz == 0 || ix == v.nx - 1 || iy == v.ny - 1 || iz == v.nz - 1;
++    lab[id] = (edge && !occ[id]) ? 1 : 0;
++}
++
++// one relaxation sweep, in place (monotone 0 -> 1, so the races are benign)
++__global__ void k_cav_flood(SphVox v, const unsigned char* __restrict__ occ,
++                            unsigned char* lab, int* changed)
++{
++    const size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
++    if (id >= (size_t)v.nx * v.ny * v.nz) return;
++    if (occ[id] || lab[id]) return;
++    const int ix = (int)(id % v.nx), iy = (int)((id / v.nx) % v.ny), iz = (int)(id / ((size_t)v.nx * v.ny));
++    const size_t sy = v.nx, sz = (size_t)v.nx * v.ny;
++    if ((ix > 0 && lab[id - 1]) || (ix < v.nx - 1 && lab[id + 1]) ||
++        (iy > 0 && lab[id - sy]) || (iy < v.ny - 1 && lab[id + sy]) ||
++        (iz > 0 && lab[id - sz]) || (iz < v.nz - 1 && lab[id + sz]))
++    {
++        lab[id] = 1;
++        *changed = 1;
++    }
++}
++
++// separable max filter along one axis, half-width R
++__global__ void k_cav_dilate(SphVox v, const unsigned char* __restrict__ in,
++                             unsigned char* __restrict__ out, int axis, int R)
++{
++    const size_t id = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
++    if (id >= (size_t)v.nx * v.ny * v.nz) return;
++    const int c[3] = { (int)(id % v.nx), (int)((id / v.nx) % v.ny), (int)(id / ((size_t)v.nx * v.ny)) };
++    const int n[3] = { v.nx, v.ny, v.nz };
++    const size_t st[3] = { 1, (size_t)v.nx, (size_t)v.nx * v.ny };
++    unsigned char m = 0;
++    for (int k = -R; k <= R && !m; ++k)
++    {
++        const int j = c[axis] + k;
++        if (j < 0 || j >= n[axis]) continue;
++        m = in[(size_t)((long long)id + (long long)k * (long long)st[axis])];
++    }
++    out[id] = m;
++}
++
++template <class Real>
++void launch_cav_occupy(SphPtrsT<Real> s, const SphVox& v, unsigned char* occ, cudaStream_t st)
++{
++    k_cav_occupy<Real><<<nblocks(s.d.num), BLK, 0, st>>>(s, v, occ);
++}
++
++static unsigned vblocks(const SphVox& v) { return (unsigned)(((size_t)v.nx * v.ny * v.nz + BLK - 1) / BLK); }
++
++void launch_cav_seed(const SphVox& v, const unsigned char* occ, unsigned char* lab, cudaStream_t st)
++{
++    k_cav_seed<<<vblocks(v), BLK, 0, st>>>(v, occ, lab);
++}
++
++void launch_cav_flood(const SphVox& v, const unsigned char* occ, unsigned char* lab, int* changed, cudaStream_t st)
++{
++    k_cav_flood<<<vblocks(v), BLK, 0, st>>>(v, occ, lab, changed);
++}
++
++void launch_cav_dilate(const SphVox& v, const unsigned char* in, unsigned char* out, int axis, int R, cudaStream_t st)
++{
++    k_cav_dilate<<<vblocks(v), BLK, 0, st>>>(v, in, out, axis, R);
++}
++
+ void sph_set_soldbox(int on, double z, double y0, double y1)
+ {
+     sph_use_soldbox = on ? 1 : 0;
+@@ -2090,12 +2363,13 @@
+     launch_pass1_solid(s, st);
+ }
+ 
+-template <class Real>
+-void launch_pass1_fluid(SphPtrsT<Real> s, cudaStream_t st)
++// CAV = SPH_CAV mode 2 (vapour void); false compiles the HEAD kernels unchanged
++template <class Real, bool CAV>
++static void launch_pass1_fluid_t(SphPtrsT<Real> s, cudaStream_t st)
+ {
+     if (!sph_fast_fluid_loop)
+     {
+-        k_pass1_fluid<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
++        k_pass1_fluid<Real, CAV><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+         return;
+     }
+     // S1: launch over the cell-sorted order.  sorted[] holds numP slots, which
+@@ -2106,7 +2380,7 @@
+                            : sph_sorted_threads;
+     if (sorted)
+     {
+-        k_pass1_fluid_body<Real, false, true><<<nblocks(s.d.numP), BLK, 0, st>>>(s);
++        k_pass1_fluid_body<Real, false, true, CAV><<<nblocks(s.d.numP), BLK, 0, st>>>(s);
+         return;
+     }
+     // P1: the list pays off only in fp64; fp32 is traversal bound and the fused
+@@ -2116,18 +2390,25 @@
+         if (sph_use_fluid_list && s.fwidth > 0)
+         {
+             k_fluid_nbr_build<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+-            k_pass1_fluid_body<Real, true><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
++            k_pass1_fluid_body<Real, true, false, CAV><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+             return;
+         }
+-        k_pass1_fluid_body<Real, false><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
++        k_pass1_fluid_body<Real, false, false, CAV><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+     }
+     else
+     {
+-        k_pass1_fluid_body<Real, false><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
++        k_pass1_fluid_body<Real, false, false, CAV><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+     }
+ }
+ 
+ template <class Real>
++void launch_pass1_fluid(SphPtrsT<Real> s, cudaStream_t st)
++{
++    if (sph_cav_mode == 2) launch_pass1_fluid_t<Real, true>(s, st);
++    else                   launch_pass1_fluid_t<Real, false>(s, st);
++}
++
++template <class Real>
+ void launch_pass1_solid(SphPtrsT<Real> s, cudaStream_t st)
+ {
+     if (sph_use_static_solid)   // C19: one path for the whole run, even with no pair
+@@ -2315,6 +2596,7 @@
+     template void launch_update_pos<Real>(SphPtrsT<Real>, cudaStream_t);                \
+     template void launch_constitution<Real>(SphPtrsT<Real>, cudaStream_t);              \
+     template void launch_pass2<Real>(SphPtrsT<Real>, cudaStream_t);                     \
++    template void launch_cav_occupy<Real>(SphPtrsT<Real>, const SphVox&, unsigned char*, cudaStream_t); \
+     template void launch_update<Real>(SphPtrsT<Real>, cudaStream_t);                    \
+     template void launch_nor_sumvecn<Real>(SphPtrsT<Real>, Real*, cudaStream_t);        \
+     template void launch_nor_normalize<Real>(SphPtrsT<Real>, Real*, cudaStream_t);      \
