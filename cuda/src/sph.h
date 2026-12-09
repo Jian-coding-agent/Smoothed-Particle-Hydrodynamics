@@ -25,6 +25,17 @@
 #include <cstdlib>
 #include <cmath>
 
+// On MSVC, <windows.h> (pulled in indirectly by CCCL/CUB) defines `near` and
+// `far` as empty macros.  The cavity classification uses `near` as an ordinary
+// identifier (k_cav_near, launch_cav_near), so the macro would erase it and the
+// kernels would not compile.  Undefine them here, before any declaration.
+#ifdef near
+#undef near
+#endif
+#ifdef far
+#undef far
+#endif
+
 // ---------------------------------------------------------------------------
 // Runtime problem size.  Everything that used to be a compile-time constant
 // (num / ntotal / solnum and the neighbour grid) now comes from the deck, so
@@ -178,6 +189,15 @@ struct SphPtrsT
     // Per-particle smoothing length (fluid: h0*(rho0/rho)^(1/3), capped;
     // solids/walls: h0).  The neighbour grid uses cs = 3*h0*h_cap.
     Real* h;
+    // L2 (Rezavand 2020 Eq. 11-12): transport-velocity formulation for the light
+    // phase.  vt is the advection velocity, Atr the extra stress rho v (vt - v)
+    // (3x3, component-major like A/F).  Only gas particles use them.
+    Real* vt;       // [3*NUM]
+    Real* Atr;      // [9*NUM]
+    // Three-phase: per-particle sound speed (liquid SPH_C_LIQ, gas SPH_C_GAS;
+    // refreshed by k_prepare).  Read only by the MP (impedance) Riemann branch,
+    // so the single-phase path never touches it.  See docs/THREEPHASE_PUMP.md.
+    Real* c;
     // Numerical cavitation marker (0 = liquid, 1 = cavity seed).  Seeded once
     // from the neighbour count; used by k_prepare to blend p toward p_vap.
     Real* alpha;
@@ -274,6 +294,36 @@ __device__ __forceinline__ int sph_pair_hi(const SphPtrsT<Real>& s, int p, int q
         return (s.gid[p] > s.gid[q]) ? p : q;
     return (p > q) ? p : q;
 }
+
+// ---------------------------------------------------------------------------
+// Three-phase (docs/THREEPHASE_PUMP.md): the phase is carried in `itype`,
+// which already separates solid (-20), wall/rotor ([-10,0]) and fluid (>0).
+// The fluid block is split into liquid (2) and gas (3), so every existing
+// `itype > 0` dispatch keeps working without a new array or a new deck column.
+// ---------------------------------------------------------------------------
+template <class Real>
+__device__ __forceinline__ bool sph_is_gas(const SphPtrsT<Real>& s, int q)
+{
+    return s.itype[q] > Real(2.5);
+}
+template <class Real>
+__device__ __forceinline__ bool sph_is_liq(const SphPtrsT<Real>& s, int q)
+{
+    const Real t = s.itype[q];
+    return t > Real(0.0) && t <= Real(2.5);
+}
+
+// 1 = the three-phase model (SPH_PHASE3).  0 leaves every expression of the
+// single-phase solver untouched, bit for bit.
+extern int sph_phase3;
+// Liquid and gas sound speed, the vapour density (HEM) and the gas pressure
+// floor (Pa gauge; -101325 would be a full vacuum, the default is -100 kPa).
+void sph_set_phase3(int on, double c_liq, double c_gas, double rho_vap, double p_min_gas,
+                    double alpha_max, double cav_tau);
+// Zhang et al. (2022) Eq. (20)-(22) solid-boundary penalty force (SPH_PENALTY).
+void sph_set_penalty(int on, double hs, double scale);
+void sph_apply_penalty();
+void sph_apply_phase3();
 
 // ---------------------------------------------------------------------------
 // P13: Pia and solidPack hold one slot per *solid* particle, not one per index
@@ -658,6 +708,20 @@ template <class Real> void launch_solid_pair_fill(SphPtrsT<Real> s, int* d_cur, 
 template <class Real> void launch_fluid_nbr_build(SphPtrsT<Real> s, cudaStream_t st);
 template <class Real> void launch_pass1_fluid_over_list(SphPtrsT<Real> s, cudaStream_t st);
 template <class Real> void launch_prepare(SphPtrsT<Real> s, cudaStream_t st);
+// Shepard density reinitialisation over same-phase neighbours (SPH_REINIT_EVERY).
+template <class Real> void launch_density_reinit(SphPtrsT<Real> s, cudaStream_t st);
+// L1: light-phase density from the particle summation (Rezavand 2020 Eq. 4).
+template <class Real> void launch_gas_density(SphPtrsT<Real> s, cudaStream_t st);
+// L2: transport-velocity update for the light phase (Rezavand 2020 Eq. 11-12).
+template <class Real> void launch_tvf_update(SphPtrsT<Real> s, cudaStream_t st);
+void sph_set_tvf(int on, double pb);
+// L3: fluid-solid Riemann along the wall normal + no-suction ghost floor.
+void sph_set_wall_n(int on);
+// L6: Schnerr-Sauer cavitation source with nucleation seed and volume coupling.
+void sph_set_cav_rp(int on, double n0, double cd, double alpha_min, double rb_min);
+void sph_apply_cav_rp();
+void sph_apply_wall_n();
+void sph_apply_tvf();
 template <class Real> void launch_pass1(SphPtrsT<Real> s, cudaStream_t st);
 // individual kernels (used by the benchmark mode)
 template <class Real> void launch_pass1_fluid(SphPtrsT<Real> s, cudaStream_t st);
