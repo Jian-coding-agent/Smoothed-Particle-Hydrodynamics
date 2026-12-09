@@ -59,13 +59,13 @@
       [0.64, 235, 220, 50], [0.80, 250, 150, 40],
       [1.00, 200, 20, 20]
     ],
-    /* 0-based water ramp for type-coloured solids: 0 m/s -> pale blue,
-       solids are drawn in a fixed grey by the shader instead of by value. */
+    /* 0-based water ramp for type-coloured solids: 0 m/s -> deep navy,
+       then saturated blue -> cyan -> green -> yellow -> red (no pale-blue
+       wash in between).  Solids are drawn in a fixed grey by the shader. */
+    /* plain linear-RGB blend: sky blue (0) -> pure red (0.5) -> pure yellow (1),
+       interpolated in RGB, as requested for comparison. */
     water0: [
-      [0.00, 190, 228, 255], [0.10, 160, 216, 252],
-      [0.30, 80, 200, 250], [0.50, 40, 200, 120],
-      [0.70, 235, 220, 50], [0.85, 250, 150, 40],
-      [1.00, 200, 20, 20]
+      [0.00, 0, 174, 255], [0.50, 255, 0, 0], [1.00, 255, 255, 0]
     ]
   };
 

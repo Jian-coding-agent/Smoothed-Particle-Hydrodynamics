@@ -52,3 +52,37 @@ python cases\drip_microchannel\chi\make_scaled.py --speed 0.05
 - 断面通量估计有 ±30% 偏差（薄层估算法在格点边界会多算一层），流量以柱塞给定值
   Q = U_p × 4 mm² 为准。
 - 只做了基准和浅两个几何；窄/宽/深还没跑（每个约 3.5 分钟）。
+
+## 视频
+
+**3D（three.js 渲染器 1.0.0，推荐）**：`figs/hi3d_base.mp4`、`figs/hi3d_shallow.mp4`，
+23 帧 / 8 fps / 1600×900，按压力着色。
+
+```bat
+:: 1. 只保留流体行（丢掉壁面），否则 `--keep auto` 会把壁面也画出来
+python cases\filter_frames.py _runs\hi_base2 _runs\hi3d_frames _runs\hi_base2\deck.sphbin
+:: 2. 按空间裁剪到水道（不然飞散的液滴会把相机视野拉飞）
+python _runs\filt_box.py _runs\hi3d_frames _runs\hi3d_chan 0 0.0252 -0.0012 0.0012 -0.0001 0.001
+:: 3. 渲染 + 编码
+python tools\threejs-video\make_video.py run --src _runs\hi3d_chan --out _runs\hi3d_shots ^
+  --from 1 --to 23 --w 1600 --h 900 --keep auto ^
+  --box 0.0,-0.00075,-0.0001,0.0245,0.00075,0.00075 ^
+  --radius 0.034 --focus 0.01225,0,0.0003 --theta 0.25 --phi 0.42 --size 3 ^
+  --range manual --vmin 20000 --vmax 135000 --cmap turbo --val p_Pa --fps 8 ^
+  --video cases\drip_microchannel\figs\hi3d_base.mp4
+```
+
+坑：无头 Chrome 在 DSH 沙箱里起不来（crashpad/ProcessSingleton 被拒），要放宽文件策略；
+`--radius` 默认值不随模型缩放，毫米级算例必须显式给；`--resume` 默认开，改了色标要
+加 `--no-resume`，否则会复用旧 PNG。
+
+**2D 平面（matplotlib，备用）**：`figs/hi_flow.mp4`（23 帧，8 fps，2.9 s）由 `anim_hi.py` 生成：
+
+```bat
+python cases\drip_microchannel\chi\anim_hi.py --out cases\drip_microchannel\figs\hi_flow.mp4 ^
+       _runs\hi_base2:base_D0.60 _runs\hi_shallow:shallow_D0.40
+```
+
+x-y 平面、按流向速度着色（y 方向拉伸约 20 倍，否则 0.6 mm 宽的水道就是一根头发丝）。
+左边基准、右边浅流道，同一时间轴，可以直接看几何变化对速度场的影响。前 5 帧是柱塞
+启动的过渡段。
