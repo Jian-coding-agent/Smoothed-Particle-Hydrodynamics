@@ -1,0 +1,43 @@
+{
+  "spacing": 0.005,
+  "domain": {"min": [-0.025, -0.025, -0.025], "max": [0.625, 0.070, 0.625]},
+  "parts": [
+    {
+      "name": "water",
+      "role": "fluid",
+      "itype": 2.0,
+      "rho": 1000.0,
+      "geom": {"type": "box", "min": [0.0, 0.0, 0.0], "max": [0.20, 0.04, 0.40]}
+    },
+    {
+      "name": "wall_left",
+      "role": "rigid",
+      "geom": {"type": "box", "min": [-0.025, -0.025, -0.025], "max": [0.0, 0.070, 0.625]}
+    },
+    {
+      "name": "wall_right",
+      "role": "rigid",
+      "geom": {"type": "box", "min": [0.60, -0.025, -0.025], "max": [0.625, 0.070, 0.625]}
+    },
+    {
+      "name": "wall_floor",
+      "role": "rigid",
+      "geom": {"type": "box", "min": [0.0, -0.025, -0.025], "max": [0.60, 0.070, 0.0]}
+    },
+    {
+      "name": "wall_lid",
+      "role": "rigid",
+      "geom": {"type": "box", "min": [0.0, -0.025, 0.60], "max": [0.60, 0.070, 0.625]}
+    },
+    {
+      "name": "wall_front",
+      "role": "rigid",
+      "geom": {"type": "box", "min": [0.0, -0.025, 0.0], "max": [0.60, 0.0, 0.60]}
+    },
+    {
+      "name": "wall_back",
+      "role": "rigid",
+      "geom": {"type": "box", "min": [0.0, 0.04, 0.0], "max": [0.60, 0.070, 0.60]}
+    }
+  ]
+}
