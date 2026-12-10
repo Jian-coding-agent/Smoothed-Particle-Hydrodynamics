@@ -1,5 +1,7 @@
 # 三相（固 / 液 / 气）+ 空化相变 —— 水泵算例
 
+> **2026-12-09 注：** 本文的实测部分（§0、§10）来自单相 pass 1——发射器在主机端读 `__device__` 标志，读到的是恒为 0 的影子副本，多相配对物理从未运行（`review/Claude/MULTIPHASE-2026-12-08.md` C46）。`cuda/src` 里的多相模型已按该评审 §3 重写；需要更新的段落列在评审 M13；泵的运行方法（封闭空气 + `SPH_MP_OPEN=0`）见评审 §6。
+
 **English summary:** design for turning the pump case into a three-phase problem:
 the existing solid (rigid rotor/walls, elastic body), liquid water with a vapour
 volume fraction, and a discrete gas phase (air). Cavitation is a phase change

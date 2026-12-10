@@ -1,5 +1,7 @@
 # 多相 SPH：文献做法 vs 现在的实现
 
+> **2026-12-09 注：** §6 的 L1–L6 状态和压缩盒数值来自单相 pass 1（`review/Claude/MULTIPHASE-2026-12-08.md` C46）。现行模型见该评审 §3，验证见 §5。
+
 **English summary:** what the literature actually prescribes for (a) multi-phase
 WCSPH with a large density ratio, (b) the solid boundary in multi-phase flow and
 (c) cavitation, compared line by line with what `cuda/src` does today, and the
