@@ -34,8 +34,8 @@
 // cadence is what a video needs, and 0 disables result frames entirely.
 // ---------------------------------------------------------------------------
 static int g_out_cadence = 500;
-// Shepard density reinitialisation cadence in steps (SPH_REINIT_EVERY); 0 = off,
-// which is the default and leaves the shipped decks bit-identical.
+// Shepard density filter cadence in steps (SPH_REINIT_EVERY); 0 = off, which is
+// the default and leaves the shipped decks bit-identical.
 static int g_reinit_every = 0;
 
 // ---------------------------------------------------------------------------
@@ -112,21 +112,15 @@ static double g_cav_tau = 2e-4;
 // 1.0 = the original fixed-h behaviour.
 static double g_h_cap = 1.0;
 static double h_cell_size() { return 3.0 * SPH_HSML * g_h_cap; }
-// Three-phase model (docs/THREEPHASE_PUMP.md).  Off by default; the switch and
-// the phase constants live in sph_kernels.cu (sph_set_phase3).
-static int    g_phase3 = 0;
-static double g_c_liq = SPH_C0;
-static double g_c_gas = SPH_C0;
-static double g_rho_vap = 0.017;
-static double g_p_min_gas = -100000.0;
-static double g_alpha_max = 0.5;
-static double g_cav_tau3 = 1.0e-4;
-// Zhang et al. (2022) Eq. (20)-(22) solid-boundary penalty (SPH_PENALTY).
-static int    g_penalty = 0;         // SPH_PENALTY (Z22 Eq. 20-22)
-static int    g_wall_n = 0;          // L3: wall-normal Riemann + no-suction floor
-static int    g_cav_rp = 0;          // L6: Schnerr-Sauer cavitation source
-static double g_cav_n0 = 1.0e10, g_cav_cd = 0.02, g_alpha_min = 1.0e-4, g_rb_min = 1.0e-6;
+// Multi-phase model (SPH_PHASE3, see sph.h).  main() parses the switches, the
+// deck supplies sigma0 and the gas rest density (Solver::load_deck), and every
+// change is handed to sph_set_phase3.
+static SphPhase3Params g_mp;
+// Zhang et al. (2022) wall extras: SPH_PENALTY (Eq. 20-22), SPH_WALL_N (Eq. 15-17).
+static int    g_penalty = 0;
 static double g_penalty_scale = 1.0;
+static int    g_wall_n = 0;
+static int    g_mp_report = 5000;    // [phase] report cadence in steps (SPH_PHASE_REPORT)
 static void apply_cavitation()
 {
     sph_set_p_vap(g_p_vap);
@@ -137,11 +131,9 @@ static void apply_cavitation()
     sph_set_cav_seed_r(g_cav_seed_r);
     sph_set_cav_tau(g_cav_tau);
     sph_set_h_cap(g_h_cap);
-    sph_set_phase3(g_phase3, g_c_liq, g_c_gas, g_rho_vap, g_p_min_gas,
-                   g_alpha_max, g_cav_tau3);
+    sph_set_phase3(g_mp);
     sph_set_penalty(g_penalty, SPH_HSML, g_penalty_scale);
     sph_set_wall_n(g_wall_n);
-    sph_set_cav_rp(g_cav_rp, g_cav_n0, g_cav_cd, g_alpha_min, g_rb_min);
 }
 
 // Advance the rotor state for the step that is about to run and hand back the
@@ -489,6 +481,113 @@ struct Solver
     Real* dev_alloc_real(size_t count) { return (Real*)dev_alloc(count * sizeof(Real)); }
     Real* dev_alloc_real_raw(size_t count) { return (Real*)dev_alloc_raw(count * sizeof(Real)); }
 
+    // Multi-phase set-up from the deck: phase counts, sigma0 (the number density
+    // sum_j W_ij of the deck's cubic lattice, j = i included), the default
+    // background pressure of the gas TVF, and the time-step check against the
+    // gas sound speed.  Refuses a gas deck without SPH_PHASE3.
+    bool mp_from_deck(const std::vector<double>& rows, int nf, int numAll)
+    {
+        int nliq = 0, ngas = 0, igas = -1;
+        for (int i = 0; i < numAll; ++i)
+        {
+            const double t = rows[(size_t)i * nf + 9];
+            if (t > 2.5) { ++ngas; if (igas < 0) igas = i; }
+            else if (t > 0.0) ++nliq;
+        }
+        if (!g_mp.on)
+        {
+            if (ngas > 0)
+            {
+                fprintf(stderr, "the deck has %d gas particles (itype 3): run it with "
+                                "SPH_PHASE3=1\n", ngas);
+                return false;
+            }
+            return true;
+        }
+        // lattice spacing from a gas particle (else a liquid one): m = rho0 dx^3
+        int iref = igas;
+        if (iref < 0)
+            for (int i = 0; i < numAll && iref < 0; ++i)
+                if (rows[(size_t)i * nf + 9] > 0.0) iref = i;
+        double dx = SPH_HSML, rho0g = 1.2;
+        if (iref >= 0)
+            dx = std::cbrt(rows[(size_t)iref * nf + 8] / rows[(size_t)iref * nf + 13]);
+        if (igas >= 0) rho0g = rows[(size_t)igas * nf + 13];
+        const double hk = 1.5 * SPH_HSML;
+        const double wcoe = 21.0 / (256.0 * SPH_PI_ * hk * hk * hk);
+        double sig = 0.0;
+        const int nl = (int)std::ceil(2.0 * hk / dx) + 1;
+        for (int a = -nl; a <= nl; ++a)
+            for (int b = -nl; b <= nl; ++b)
+                for (int c = -nl; c <= nl; ++c)
+                {
+                    const double q = std::sqrt((double)(a * a + b * b + c * c)) * dx / hk;
+                    if (q >= 2.0) continue;
+                    const double t = 2.0 - q;
+                    sig += wcoe * t * t * t * t * (1.0 + 2.0 * q);
+                }
+        g_mp.sigma0 = sig;
+        // gas sound speed at rest and the default p_b = 4 rho0 c^2 (12 % of a
+        // lattice displacement relaxed per step, see k_pass1_fluid_body)
+        const double cg0 = (g_mp.c_gas_lin > 0.0) ? g_mp.c_gas_lin
+                                                  : std::sqrt(g_mp.gas_gamma * g_mp.p_atm / rho0g);
+        if (!(g_mp.tvf_pb > 0.0)) g_mp.tvf_pb = 4.0 * rho0g * cg0 * cg0;
+        // acoustic CFL on h = 1.5 hsml: the gas, and the liquid at alpha_max
+        const double cl = g_mp.c_liq / std::sqrt(1.0 - g_mp.alpha_max);
+        const double cmax = (ngas > 0) ? std::max(cg0, cl) : cl;
+        const double cfl = (cmax + SPH_MAXV) * SPH_DT / hk;
+        printf("[phase] multi-phase ON: liquid %d, gas %d particles; dx %.4g m, "
+               "sigma0 dx^3 = %.5f\n", nliq, ngas, dx, sig * dx * dx * dx);
+        printf("[phase] gas: rho0 %.4g kg/m3, %s, c0 = %.1f m/s, TVF %s (p_b = %.4g Pa)\n",
+               rho0g, g_mp.c_gas_lin > 0.0 ? "linear EOS" :
+                      (g_mp.gas_gamma == 1.0 ? "isothermal ideal gas" : "polytropic ideal gas"),
+               cg0, g_mp.tvf ? "on" : "off", g_mp.tvf_pb);
+        printf("[phase] liquid: c %.4g m/s, vapour %s (p_vap %.0f Pa gauge, rho_v %.4g, "
+               "alpha_max %.2f, %s)\n", g_mp.c_liq, g_p_vap < 0.0 ? "ON" : "off", g_p_vap,
+               g_mp.rho_vap, g_mp.alpha_max,
+               g_mp.cav_rp ? "Schnerr-Sauer rate" : "relaxation");
+        // a liquid particle at a void: vapour if it carries vapour or is within
+        // dp of p_vap (default: half way to the gauge zero), else an open surface
+        if (!(g_mp.dp > 0.0)) g_mp.dp = std::max(1000.0, -0.5 * g_p_vap);
+        if (g_p_vap < 0.0)
+        {
+            if (g_mp.open)
+                printf("[phase] liquid at a void: vapour if it carries vapour or p < %.0f Pa "
+                       "(p_vap + %.0f), else an open surface (SPH_MP_OPEN=0: always vapour)\n",
+                       g_p_vap + g_mp.dp, g_mp.dp);
+            else
+                printf("[phase] liquid at a void: always vapour (SPH_MP_OPEN=0, no open "
+                       "liquid surface)\n");
+        }
+        if (g_mp.pb_tic)
+            printf("[phase] momentum on p + p_b,i with p_b,i = max(0, %.0f Pa - p_i) "
+                   "(tensile instability control, SPH_MP_PB=tic)\n", g_mp.pb_floor);
+        else
+        {
+            const double pbm = (g_mp.pb_mom >= 0.0) ? g_mp.pb_mom : g_mp.p_atm;
+            printf("[phase] momentum on p + p_b, p_b = %.0f Pa%s\n", pbm,
+                   g_mp.pb_mom >= 0.0 ? " (SPH_MP_PB)" : " (p_atm)");
+            if (pbm + std::min(g_p_vap, 0.0) < 0.0)
+                printf("[phase] WARNING: p_b < -p_vap: a liquid near p_vap is in tension "
+                       "in the momentum equation\n");
+        }
+        printf("[phase] CFL (c_max + v_max) dt / h = (%.1f + %.0f) %.3g / %.4g = %.3f\n",
+               cmax, (double)SPH_MAXV, (double)SPH_DT, hk, cfl);
+        if (cfl > 0.25)
+            printf("[phase] WARNING: CFL %.3f > 0.25 at the velocity clamp SPH_MAXV; "
+                   "fine while the flow stays well below it\n", cfl);
+        if (cmax * SPH_DT / hk > 0.25)
+        {
+            fprintf(stderr, "[phase] the build's dt = %g s is too large for c = %.1f m/s: "
+                            "c dt / h = %.3f > 0.25.  Build with a smaller SPH_DT, or give "
+                            "the gas a lower sound speed (SPH_C_GAS, linear EOS)\n",
+                    (double)SPH_DT, cmax, cmax * SPH_DT / hk);
+            return false;
+        }
+        sph_set_phase3(g_mp);
+        return true;
+    }
+
     void alloc_state()
     {
         const size_t n1 = (size_t)g.d.numP;   // owned + ghosts (D1)
@@ -522,22 +621,22 @@ struct Solver
             std::vector<Real> h0v(n1, Real(SPH_HSML));
             CUDA_CHECK(cudaMemcpy(g.h, h0v.data(), n1 * sizeof(Real), cudaMemcpyHostToDevice));
         }
-        // Three-phase: per-particle sound speed, filled from the phase (itype) at
-        // load and refreshed by k_prepare.  Allocated unconditionally so the
-        // kernel that stores it has a valid pointer; never read when off.
-        g.c      = dev_alloc_real(n1);
+        // Multi-phase state: the phase sound speed (k_prepare fills it) and the
+        // light phase's transport-velocity correction, the previous step's (vt)
+        // and this step's (vtn), swapped after every step.  Only with the model
+        // on: no single-phase kernel touches them.
+        if (g_mp.on)
         {
-            std::vector<Real> c0v(n1, Real(SPH_C0));
-            CUDA_CHECK(cudaMemcpy(g.c, c0v.data(), n1 * sizeof(Real), cudaMemcpyHostToDevice));
+            g.c   = dev_alloc_real(n1);
+            g.vt  = dev_alloc_real(n3);
+            g.vtn = dev_alloc_real(n3);
+            CUDA_CHECK(cudaMemset(g.c,   0, n1 * sizeof(Real)));
+            CUDA_CHECK(cudaMemset(g.vt,  0, n3 * sizeof(Real)));
+            CUDA_CHECK(cudaMemset(g.vtn, 0, n3 * sizeof(Real)));
         }
 
         g.A      = dev_alloc_real(n9);
         g.F      = dev_alloc_real(n9);
-        // L2: transport-velocity state for the light phase (Rezavand 2020).
-        g.vt     = dev_alloc_real(n3);
-        g.Atr    = dev_alloc_real(n9);
-        CUDA_CHECK(cudaMemset(g.vt,  0, n3 * sizeof(Real)));
-        CUDA_CHECK(cudaMemset(g.Atr, 0, n9 * sizeof(Real)));
         g.DFdt   = dev_alloc_real(n9);
         // D1: one Pia slot per particle index >= ntotal (owned solids, owned
         // walls and the ghost block), so the kernels keep indexing by q - ntotal.
@@ -612,8 +711,8 @@ struct Solver
         void* ptrs[] = {
             g.x, g.vx, g.X0, g.vecn, g.PIJW, g.SForce, g.dvxdt, g.viscos,
             g.rho, g.irho, g.rho0, g.mass, g.p, g.itype, g.SurF, g.SurFD, g.drhodt, g.alpha, g.h,
-            g.c,
-            g.A, g.F, g.DFdt, g.Pia, g.solidPack, g.vt, g.Atr,
+            g.c, g.vt, g.vtn,
+            g.A, g.F, g.DFdt, g.Pia, g.solidPack,
             g.sCnt, g.sQ, g.sG, g.sB, g.sD,
             g.fnbr, g.fcnt,
             g.cellStart, g.cellCur, g.cellSolid, g.cellFluid, g.sorted,
@@ -846,30 +945,18 @@ struct Solver
         };
         up1(g.p, 3); up1(g.mass, 8); up1(g.itype, 9); up1(g.rho0, 13);
 
-        // Three-phase: the sound speed of every particle comes from its phase.
-        if (g_phase3)
-        {
-            int nliq = 0, ngas = 0;
-            for (int i = 0; i < numAll; ++i)
-            {
-                const double t = rows[(size_t)i * nf + 9];
-                const bool gas = t > 2.5;
-                t1[i] = gas ? (Real)g_c_gas : (Real)g_c_liq;
-                if (gas) ++ngas; else if (t > 0.0) ++nliq;
-            }
-            CUDA_CHECK(cudaMemcpy(g.c, t1.data(), t1.size() * sizeof(Real), cudaMemcpyHostToDevice));
-            printf("[phase] liquid %d, gas %d, solid %d, wall %d\n", nliq, ngas, ns, nw);
-        }
+        // Multi-phase: the gas (itype 3) needs SPH_PHASE3 -- without it the gas
+        // rows would run as water at 1.2 kg/m3.  With it, the lattice number
+        // density sigma0 and the gas rest density come from the deck.
+        if (!mp_from_deck(rows, nf, numAll)) return false;
 
-        // rho clamp of the reference solver.  Per phase in the three-phase mode:
-        // the gas is floored just under its own rho0, the liquid keeps the global
-        // SPH_RHO_MIN, so the shipped decks are unchanged.
+        // rho clamp of the reference solver (the liquid's; the gas density is a
+        // summation, recomputed before the first pass 1)
         for (int i = 0; i < numAll; ++i)
         {
             double r = rows[(size_t)i * nf + 7];
-            const double rmin = (g_phase3 && rows[(size_t)i * nf + 9] > 2.5)
-                                    ? 0.96 * rows[(size_t)i * nf + 13] : g_rho_min;
-            if (r < rmin) r = rmin;
+            const bool gas = g_mp.on && rows[(size_t)i * nf + 9] > 2.5;
+            if (!gas && r < g_rho_min) r = g_rho_min;
             t1[i] = (Real)r;
         }
         CUDA_CHECK(cudaMemcpy(g.rho, t1.data(), t1.size() * sizeof(Real), cudaMemcpyHostToDevice));
@@ -1222,6 +1309,9 @@ struct Solver
         launch_cell_scan(g.cellStart, g.cellCur, g.d.ncell, d_scan_tmp, d_scan_bytes, 0);
         launch_cell_scatter(g, g.cellCur, 0);
         launch_cell_sort(g.cellStart, g.sorted, g.d.ncell, g.gid, 0);
+        // Multi-phase: the gas density is the particle summation over the
+        // configuration pass 1 is about to see (it also refreshes p, c, 1/rho, h)
+        if (g_mp.on) launch_gas_density(g, 0);
 
         if (g_rotor_on)
             CUDA_CHECK(cudaMemsetAsync(d_torq, 0, (size_t)g.d.num * sizeof(Real), 0));
@@ -1284,18 +1374,12 @@ struct Solver
             launch_rotor_v(g, Real(g_rotor_apply_theta), Real(g_rotor_apply_omega), Real(g_rotor_dtheta), 0);
         }
         launch_update(g, 0);
-
-        // Density reinitialisation (SPH_REINIT_EVERY, 0 = off): the Shepard
-        // estimate of the reference density over same-phase neighbours.  It runs
-        // after the position/velocity update so the next step's k_prepare sees
-        // the corrected rho.
+        // Shepard filter of the liquid density (SPH_REINIT_EVERY, 0 = off).  After
+        // the update, so the next step's k_prepare sees the filtered rho.
         if (g_reinit_every > 0 && ((itime + 1) % g_reinit_every) == 0)
             launch_density_reinit(g, 0);
-        // L2: transport-velocity correction and extra stress (Rezavand Eq. 11-12)
-        launch_tvf_update(g, 0);
-        // L1: the light phase reads its density off the particle summation after
-        // the positions have moved (Rezavand 2020 Eq. 4).
-        launch_gas_density(g, 0);
+        // the transport-velocity correction of this step becomes the previous one
+        if (g_mp.on) std::swap(g.vt, g.vtn);
         if (dump)
         {
             dump_real("x0", g.x); dump_real("x1", g.x + g.d.num); dump_real("x2", g.x + 2 * g.d.num);
@@ -1311,6 +1395,55 @@ struct Solver
 
     // ---------------- result<N>.dat ----------------
     // ---------------- result<N>.sphbin ----------------
+    // [phase] diagnostics of the multi-phase model: the liquid (how many
+    // particles carry vapour, the vapour volume, the largest fraction, the
+    // lowest pressure) and the gas (volume, density and pressure range).  It
+    // copies five per-particle arrays, so it runs at the report cadence only.
+    void report_phase(long long itime)
+    {
+        const int nf = g.d.ntotal;
+        if (nf <= 0) return;
+        std::vector<Real> hr(nf), hp(nf), ha(nf), hm(nf), ht(nf);
+        CUDA_CHECK(cudaMemcpy(hr.data(), g.rho,   (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hp.data(), g.p,     (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ha.data(), g.alpha, (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(hm.data(), g.mass,  (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ht.data(), g.itype, (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
+        int nliq = 0, ngas = 0, ncav = 0;
+        double vliq = 0.0, vvap = 0.0, amax = 0.0, plmin = 1e300;
+        double vgas = 0.0, rgmin = 1e300, rgmax = -1e300, pgmin = 1e300, pgmax = -1e300;
+        for (int i = 0; i < nf; ++i)
+        {
+            const double m = (double)hm[i], r = (double)hr[i], pp = (double)hp[i];
+            if ((double)ht[i] > 2.5)
+            {
+                ++ngas;
+                vgas += m / r;
+                rgmin = std::min(rgmin, r); rgmax = std::max(rgmax, r);
+                pgmin = std::min(pgmin, pp); pgmax = std::max(pgmax, pp);
+                continue;
+            }
+            ++nliq;
+            vliq += m / r;
+            plmin = std::min(plmin, pp);
+            const double a = (double)ha[i];
+            if (a > 0.0)
+            {
+                ++ncav;
+                vvap += a * (m / r);
+                amax = std::max(amax, a);
+            }
+        }
+        printf("[phase] t=%.5g s  liquid %d (%.4g L): %d with vapour, %.4g mL vapour "
+               "(alpha <= %.3f), p_min %.0f Pa", (double)itime * SPH_DT, nliq, 1e3 * vliq,
+               ncav, 1e6 * vvap, amax, nliq ? plmin : 0.0);
+        if (ngas > 0)
+            printf("  |  gas %d (%.4g L): rho %.4g..%.4g kg/m3, p %.0f..%.0f Pa",
+                   ngas, 1e3 * vgas, rgmin, rgmax, pgmin, pgmax);
+        printf("\n");
+        fflush(stdout);
+    }
+
     void fetch_state()
     {
         const int n = g.d.num;
@@ -1339,71 +1472,6 @@ struct Solver
             }
             else op[i] = pp[i];   // wall: contact-pressure diagnostic (Adami/legacy)
         }
-    }
-
-    // [phase] diagnostics for the three-phase model (SPH_PHASE3): the phase
-    // counts, how much of the liquid is cavitating, the vapour volume and the
-    // pressure floor.  It pulls five per-particle arrays, so it runs at the
-    // report cadence and not every step.
-    void report_phase(long long itime)
-    {
-        const int nf = g.d.ntotal;
-        if (nf <= 0) return;
-        std::vector<Real> hr(nf), hp(nf), ha(nf), hm(nf), ht(nf);
-        // component-major with a numP stride: three separate copies, not one
-        std::vector<Real> hx(3 * (size_t)nf);
-        CUDA_CHECK(cudaMemcpy(hx.data(),            g.x,                 (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(hx.data() + nf,       g.x + g.d.numP,      (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(hx.data() + 2 * nf,   g.x + 2 * g.d.numP,  (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(hr.data(), g.rho,   (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(hp.data(), g.p,     (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(ha.data(), g.alpha, (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(hm.data(), g.mass,  (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
-        CUDA_CHECK(cudaMemcpy(ht.data(), g.itype, (size_t)nf * sizeof(Real), cudaMemcpyDeviceToHost));
-        int nliq = 0, ngas = 0, ncav = 0, ngas_in = 0;
-        double vgas = 0.0, vgas_in = 0.0, vcav = 0.0, amax = 0.0, pmin = 1e300;
-        double rg = 0.0, rgmax = 0.0;
-        // in-domain = inside the neighbour grid box (deck bbox + margin)
-        const double gx1 = g.d.gx0 + g.d.nx * g.d.cs;
-        const double gy1 = g.d.gy0 + g.d.ny * g.d.cs;
-        const double gz1 = g.d.gz0 + g.d.nz * g.d.cs;
-        for (int i = 0; i < nf; ++i)
-        {
-            const double m = (double)hm[i], r = (double)hr[i];
-            if ((double)ht[i] > 2.5)
-            {
-                ++ngas;
-                vgas += m / r;
-                rg += r;
-                if (r > rgmax) rgmax = r;
-                if ((double)hx[i] > g.d.gx0 && (double)hx[i] < gx1 &&
-                    (double)hx[nf + i] > g.d.gy0 && (double)hx[nf + i] < gy1 &&
-                    (double)hx[2 * nf + i] > g.d.gz0 && (double)hx[2 * nf + i] < gz1)
-                {
-                    ++ngas_in;
-                    vgas_in += m / r;
-                }
-                continue;
-            }
-            ++nliq;
-            const double a = (double)ha[i];
-            if (a > 1e-6)
-            {
-                ++ncav;
-                vcav += a * (m / r);
-                if (a > amax) amax = a;
-            }
-            const double p = (double)hp[i];
-            if (p < pmin) pmin = p;
-        }
-        printf("[phase] t=%.4g s  liquid %d  gas %d  cavitating %d (%.2f pct)  "
-               "vapour %.4g mL (alpha_max %.3f)  p_min %.0f Pa  "
-               "gas %.4g L inside %.4g L (%d of %d)  rho_g %.3f..%.3f kg/m3 (x%.2f)\n",
-               (double)itime * SPH_DT, nliq, ngas, ncav,
-               nliq ? 100.0 * ncav / nliq : 0.0, 1e6 * vcav, amax, pmin,
-               1e3 * vgas, 1e3 * vgas_in, ngas_in, ngas,
-               ngas ? rg / ngas : 0.0, rgmax, (ngas ? rg / ngas : 0.0) / 1.2);
-        fflush(stdout);
     }
 
     // Binary result: 128-byte header + num * 4 values (x, y, z, ppp).
@@ -1507,7 +1575,12 @@ struct Solver
     // X0, rho0, mass, itype are deck constants: not stored, fingerprinted in
     // the header instead.  A resumed run must therefore pass the same deck.
     // ------------------------------------------------------------------
-    int ckpt_array_count() const { return (sizeof(Real) < sizeof(double)) ? 9 : 6; }
+    // multi-phase adds the vapour fraction and the transport-velocity correction
+    int ckpt_array_count() const
+    {
+        return ((sizeof(Real) < sizeof(double)) ? 9 : 6) + (g_mp.on ? 2 : 0);
+    }
+    static const int CKPT_MAX_ARRAYS = 11;
 
     struct CkptArr { Real* p; size_t len; };
 
@@ -1520,11 +1593,18 @@ struct Solver
         a[3] = { g.SurF, n };
         a[4] = { g.A,    9 * n };
         a[5] = { g.vecn, 3 * n };
+        int k = 6;
         if (sizeof(Real) < sizeof(double))
         {
             a[6] = { g.u,    3 * n };
             a[7] = { g.xc,   3 * n };
             a[8] = { g.rhoc, n };
+            k = 9;
+        }
+        if (g_mp.on)
+        {
+            a[k++] = { g.alpha, n };
+            a[k++] = { g.vt,    3 * n };
         }
         return ckpt_array_count();
     }
@@ -1538,8 +1618,8 @@ struct Solver
              | (sph_use_static_solid ? 8u : 0u)      // A3 static solid list
              | (sph_use_fluid_list ? 16u : 0u)       // P1 fluid neighbour list
              | (sph_fast_fluid_loop ? 32u : 0u)      // A5 factored pass1
-             | (sph_reflect_guard ? 64u : 0u)       // M8 reflection at z = 1
-             | (sph_phase3 ? 128u : 0u);            // three-phase (SPH_PHASE3)
+             | (sph_reflect_guard ? 64u : 0u)        // M8 reflection at z = 1
+             | (g_mp.on ? 128u : 0u);                // multi-phase (SPH_PHASE3)
     }
 
     void ckpt_header(unsigned char* h, long long done, uint64_t payload) const
@@ -1590,7 +1670,7 @@ struct Solver
         FILE* f = fopen(tmp, "wb");
         if (!f) { fprintf(stderr, "[ckpt] cannot write %s\n", tmp); return false; }
 
-        CkptArr arr[9];
+        CkptArr arr[CKPT_MAX_ARRAYS];
         const int na = ckpt_arrays(arr);
         uint64_t payload = 0;
         for (int a = 0; a < na; ++a) payload += (uint64_t)arr[a].len * sizeof(Real);
@@ -1690,6 +1770,8 @@ struct Solver
         if (((flags & 1u) != 0) != f32 || ((flags & 2u) != 0) != f32)
             return bad(f32 ? "checkpoint holds fp64 state, this run is fp32"
                            : "checkpoint holds fp32 state, this run is fp64");
+        if (((flags & 128u) != 0) != (g_mp.on != 0))
+            return bad("the multi-phase model (SPH_PHASE3) differs from the run that wrote it");
         if (narray != (uint32_t)ckpt_array_count())
             return bad("array count does not match this precision");
         if (hsml != SPH_HSML || dt != SPH_DT) return bad("hsml/dt differ from this build");
@@ -1720,8 +1802,6 @@ struct Solver
             else
                 return bad("the z = 1 reflection (SPH_REFLECT) differs from the run that wrote it");
         }
-        if (((flags & 128u) != 0) != (sph_phase3 != 0))
-            return bad("the three-phase model (SPH_PHASE3) differs from the run that wrote it");
         if (fp != deck_fp)
         {
             // Print both values: a mismatch between an old checkpoint and a
@@ -1738,7 +1818,7 @@ struct Solver
         }
 
         uint64_t expect = 0;
-        CkptArr arr[9];
+        CkptArr arr[CKPT_MAX_ARRAYS];
         const int na = ckpt_arrays(arr);
         for (int a = 0; a < na; ++a) expect += (uint64_t)arr[a].len * sizeof(Real);
         if (payload != expect) return bad("payload size does not match the layout");
@@ -2901,15 +2981,6 @@ static void step_d1(Job<Real>& J, Rank<Real>& R, int itime)
     launch_update_solid(S.g, 0);
     launch_update_pos(S.g, 0);
     lap(13);
-
-    // L2 then L1: transport velocity first (it moves the light phase), then its
-    // density follows from the new configuration.
-    launch_tvf_update(S.g, 0);
-    launch_gas_density(S.g, 0);
-
-    // SPH_REINIT_EVERY: same Shepard filter as the single-GPU step().
-    if (g_reinit_every > 0 && ((itime + 1) % g_reinit_every) == 0)
-        launch_density_reinit(S.g, 0);
 
     CUDA_CHECK(cudaGetLastError());
 }
@@ -4539,7 +4610,7 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
                 printf("[steptime] step %lld\t%.3f ms/step\n", itime, 1000.0 * win_seconds / 500.0);
                 win_seconds = 0.0;
             }
-            if (g_phase3 && itime > 0 && itime % 5000 == 0) S.report_phase(itime);
+            if (g_mp.on && itime % g_mp_report == 0) S.report_phase(itime);
         }
 
         if (profile)
@@ -4555,6 +4626,7 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
             launch_cell_scan(S.g.cellStart, S.g.cellCur, S.g.d.ncell, S.d_scan_tmp, S.d_scan_bytes, 0);
             launch_cell_scatter(S.g, S.g.cellCur, 0);
         launch_cell_sort(S.g.cellStart, S.g.sorted, S.g.d.ncell, S.g.gid, 0);
+            if (g_mp.on) launch_gas_density(S.g, 0);
             CUDA_CHECK(cudaEventRecord(ev[2], 0));
             if (g_rotor_on)
                 CUDA_CHECK(cudaMemsetAsync(S.d_torq, 0, (size_t)S.g.d.num * sizeof(Real), 0));
@@ -4589,6 +4661,9 @@ static int run_case(const char* input_path, int iMaxStep, int profile, const cha
                 launch_rotor_v(S.g, Real(g_rotor_apply_theta), Real(g_rotor_apply_omega), Real(g_rotor_dtheta), 0);
             }
             launch_update(S.g, 0);
+            if (g_reinit_every > 0 && ((itime + 1) % g_reinit_every) == 0)
+                launch_density_reinit(S.g, 0);
+            if (g_mp.on) std::swap(S.g.vt, S.g.vtn);
             CUDA_CHECK(cudaEventRecord(ev[6], 0));
             CUDA_CHECK(cudaEventSynchronize(ev[6]));
             for (int k = 0; k < 6; ++k)
@@ -4887,103 +4962,7 @@ int main(int argc, char** argv)
         printf("[cav] rho_min %.1f -> %.1f (must be <= rho_cav)\n", g_rho_min, g_rho_cav);
         g_rho_min = g_rho_cav;
     }
-    // ---- three-phase model (docs/THREEPHASE_PUMP.md) -----------------------
-    // The phase is carried in itype (2 = liquid, 3 = gas); the liquid/gas sound
-    // speeds and the vapour density come from here.  Inert while SPH_PHASE3 is
-    // unset: the EOS, the Riemann solver and the density floors keep the exact
-    // single-phase expressions.
-    if (const char* e = getenv("SPH_PHASE3"))
-        g_phase3 = (strcmp(e, "off") != 0 && strcmp(e, "0") != 0) ? 1 : 0;
-    if (const char* e = getenv("SPH_C_LIQ")) g_c_liq = atof(e);
-    if (const char* e = getenv("SPH_C_GAS")) g_c_gas = atof(e);
-    if (const char* e = getenv("SPH_RHO_VAP")) g_rho_vap = atof(e);
-    if (const char* e = getenv("SPH_P_MIN_GAS")) g_p_min_gas = atof(e);
-    if (const char* e = getenv("SPH_ALPHA_MAX")) g_alpha_max = atof(e);
-    if (const char* e = getenv("SPH_CAV_TAU3")) g_cav_tau3 = atof(e);
-    if (g_phase3)
-    {
-        if (!(g_c_liq > 0.0) || !(g_c_gas > 0.0))
-        {
-            fprintf(stderr, "SPH_C_LIQ / SPH_C_GAS must be > 0 m/s\n");
-            return 2;
-        }
-        if (g_c_liq != (double)SPH_C0)
-        {
-            fprintf(stderr, "SPH_C_LIQ must equal the build's c0 (%.0f m/s): the single-phase "
-                            "EOS and the Riemann solvers are compiled against it\n", (double)SPH_C0);
-            return 2;
-        }
-        if (!(g_alpha_max > 0.0 && g_alpha_max <= 1.0))
-        {
-            fprintf(stderr, "SPH_ALPHA_MAX must be in (0,1] (got %g)\n", g_alpha_max);
-            return 2;
-        }
-        if (!(g_cav_tau3 > 0.0))
-        {
-            fprintf(stderr, "SPH_CAV_TAU3 must be > 0 s (got %g)\n", g_cav_tau3);
-            return 2;
-        }
-        printf("[phase] three-phase ON: c_liq=%.4g c_gas=%.4g m/s, rho_vap=%.4g kg/m3, "
-               "p_min_gas=%.0f Pa, alpha_max=%.2f, cav_tau=%.3g s, cavitation %s\n",
-               g_c_liq, g_c_gas, g_rho_vap, g_p_min_gas, g_alpha_max, g_cav_tau3,
-               g_p_vap < 0.0 ? "ON" : "off (set SPH_P_VAP < 0)");
-    }
     apply_cavitation();
-
-    // Zhang et al. (2022) Eq. (20)-(22): penalty force on fluid particles that
-    // approach a solid boundary.  SPH_PENALTY=1[,scale] (default off).
-    if (const char* e = getenv("SPH_PENALTY"))
-    {
-        g_penalty = 1;
-        g_penalty_scale = 1.0;
-        if (strchr(e, ',') != nullptr) sscanf(e, "%*d,%lf", &g_penalty_scale);
-        if (!(g_penalty_scale > 0.0))
-        {
-            fprintf(stderr, "SPH_PENALTY expects \"1[,scale]\" with scale > 0\n");
-            return 2;
-        }
-        sph_set_penalty(1, SPH_HSML, g_penalty_scale);
-        printf("[bc] Zhang (2022) penalty on solid boundaries: 0.01 hs/hf x %.3g\n",
-               g_penalty_scale);
-    }
-
-    // L3 (Z22 Eq. 15-17): wall-normal fluid-solid Riemann + no-suction floor.
-    if (const char* e = getenv("SPH_WALL_N"))
-    {
-        g_wall_n = (strcmp(e, "0") != 0 && strcmp(e, "off") != 0) ? 1 : 0;
-        if (g_wall_n) printf("[bc] wall-normal Riemann + max(0,.) ghost floor ON (Z22 Eq. 16-17)\n");
-    }
-
-    // L6: SPH_CAV_RP=1[,n0[,cd[,alpha_min[,rb_min]]]] -- Schnerr-Sauer cavitation
-    // source with a nucleation seed and the volume coupling.
-    if (const char* e = getenv("SPH_CAV_RP"))
-    {
-        g_cav_rp = (strcmp(e, "0") != 0 && strcmp(e, "off") != 0) ? 1 : 0;
-        if (g_cav_rp)
-        {
-            double v[4] = { g_cav_n0, g_cav_cd, g_alpha_min, g_rb_min };
-            sscanf(e, "%*d,%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3]);
-            g_cav_n0 = v[0]; g_cav_cd = v[1]; g_alpha_min = v[2]; g_rb_min = v[3];
-            sph_set_cav_rp(1, g_cav_n0, g_cav_cd, g_alpha_min, g_rb_min);
-            printf("[cav] Schnerr-Sauer source ON: n0=%.3g 1/m3, Cd=%.3g, alpha_min=%.3g, "
-                   "Rb_min=%.3g m\n", g_cav_n0, g_cav_cd, g_alpha_min, g_rb_min);
-        }
-    }
-
-    // L2: transport-velocity formulation for the light phase (Rezavand 2020
-    // Eq. 11-12).  SPH_TVF=1[,pb] with pb defaulting to 4 rho0 c0^2 of the gas.
-    if (const char* e = getenv("SPH_TVF"))
-    {
-        double pb = 4.0 * 1.2 * SPH_C0 * SPH_C0;
-        if (strchr(e, ',') != nullptr) sscanf(e, "%*d,%lf", &pb);
-        if (!(pb > 0.0))
-        {
-            fprintf(stderr, "SPH_TVF expects \"1[,p_b]\" with p_b > 0\n");
-            return 2;
-        }
-        sph_set_tvf(1, pb);
-        printf("[bc] light-phase transport velocity ON, p_b = %.0f Pa\n", pb);
-    }
 
     cudaDeviceProp prop;
     CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
@@ -5068,12 +5047,6 @@ int main(int argc, char** argv)
             printf("[cav] vacuum model mode %d (%s): p_cav = %.0f Pa gauge, class-V density "
                    "floor %.3f, tension margin %.0f Pa\n", mode,
                    mode == 2 ? "vapour floor + vapour void" : "vapour floor only", pcav, rmin, dp);
-        if (mode && g_phase3)
-        {
-            fprintf(stderr, "SPH_CAV and SPH_PHASE3 are mutually exclusive: the three-phase "
-                            "model gets its vapour pressure from the mixture EOS\n");
-            return 2;
-        }
     }
 
     if (const char* gm = getenv("SPH_GRID_MARGIN"))
@@ -5086,20 +5059,6 @@ int main(int argc, char** argv)
         }
         g_grid_margin = v;
         printf("[grid] margin %.4g m beyond one cell (default 0.02)\n", v);
-    }
-
-    if (const char* e = getenv("SPH_REINIT_EVERY"))
-    {
-        const int k = atoi(e);
-        if (k < 0)
-        {
-            fprintf(stderr, "SPH_REINIT_EVERY must be >= 0 steps (0 = off)\n");
-            return 2;
-        }
-        g_reinit_every = k;
-        if (k > 0)
-            printf("[phase] Shepard density reinitialisation every %d steps "
-                   "(same-phase neighbours only)\n", k);
     }
 
     {
@@ -5247,6 +5206,202 @@ int main(int argc, char** argv)
                        g_rotor_mu,
                        g_rotor_I > 0.0 ? "(SPH_ROTOR_INERTIA)" : "(from deck)");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Multi-phase model (sph.h; review/Claude/MULTIPHASE-2026-12-08.md).  Off
+    // unless SPH_PHASE3 is set; every kernel it touches has its own
+    // instantiation, so the single-phase runs are the code from before it.
+    //   SPH_PHASE3=1           liquid (itype 2) + gas (itype 3); vapour in the liquid
+    //   SPH_P_VAP=p            vapour pressure, Pa gauge; < 0 turns cavitation on
+    //                          (water at 20 C: 2339 - 101325 = -98986)
+    //   SPH_P_ATM=101325       absolute ambient pressure, the gauge zero of the gas
+    //   SPH_GAS_GAMMA=1        polytropic exponent of the gas (1 = isothermal)
+    //   SPH_C_GAS=c            linear gas EOS c^2 (rho - rho0) instead of the ideal gas
+    //   SPH_RHO_VAP=0.0173     saturated vapour density, kg/m3
+    //   SPH_ALPHA_MAX=0.5      largest vapour fraction of a liquid particle
+    //   SPH_CAV_TAU3=1e-4      relaxation time of the vapour transfer, s
+    //   SPH_CAV_RP=1[,n0[,Cv[,Cc[,alpha_nuc]]]]   Schnerr-Sauer rate instead
+    //   SPH_TVF=0|1[,p_b]      light-phase transport velocity (on; p_b = 4 rho0 c^2)
+    //   SPH_MP_DP=dp           a liquid within dp of p_vap borders vapour, Pa
+    //                          (default max(1000, -p_vap/2): 49.5 kPa for water)
+    //   SPH_MP_OPEN=0          no open liquid surface: every void in the liquid is
+    //                          vapour (closed tanks, or all liquid surfaces under gas)
+    //   SPH_MP_PB=tic,5000     tension control: each particle's pressure in its own
+    //                          forces is max(p_i, floor); SPH_MP_PB=<Pa> a constant
+    //                          background instead (it must exceed the deepest tension,
+    //                          and it locks slow flow to the walls, see the kernel)
+    //   SPH_PHASE_REPORT=5000  [phase] report cadence in steps (a multiple of 500)
+    // Zhang et al. (2022) wall extras, single- or multi-phase:
+    //   SPH_PENALTY=1[,scale]  penalty force on fluid near a solid (Eq. 20-22)
+    //   SPH_WALL_N=1           wall-normal Riemann + no-suction ghost (Eq. 15-17)
+    // ------------------------------------------------------------------
+    {
+        auto flag = [](const char* e) { return strcmp(e, "off") != 0 && strcmp(e, "0") != 0; };
+        auto real = [](const char* name, double& v, double lo, double hi) -> bool
+        {
+            const char* e = getenv(name);
+            if (!e) return true;
+            char* end = nullptr;
+            const double x = strtod(e, &end);
+            if (end == e || *end != '\0' || !(x > lo && x <= hi))
+            {
+                fprintf(stderr, "%s must be a number in (%g, %g] (got '%s')\n", name, lo, hi, e);
+                return false;
+            }
+            v = x;
+            return true;
+        };
+        if (const char* e = getenv("SPH_PHASE3")) g_mp.on = flag(e) ? 1 : 0;
+        g_mp.c_liq = SPH_C0;
+        if (!real("SPH_P_ATM", g_mp.p_atm, 0.0, 1e8)) return 2;
+        if (!real("SPH_GAS_GAMMA", g_mp.gas_gamma, 0.999999, 3.0)) return 2;
+        if (!real("SPH_C_GAS", g_mp.c_gas_lin, 0.0, 1e4)) return 2;
+        if (!real("SPH_RHO_VAP", g_mp.rho_vap, 0.0, 100.0)) return 2;
+        if (!real("SPH_ALPHA_MAX", g_mp.alpha_max, 0.0, 0.95)) return 2;
+        if (!real("SPH_CAV_TAU3", g_mp.cav_tau, 0.0, 1e3)) return 2;
+        if (!real("SPH_MP_DP", g_mp.dp, 0.0, 1e7)) return 2;
+        if (const char* e = getenv("SPH_MP_OPEN")) g_mp.open = flag(e) ? 1 : 0;
+        if (const char* e = getenv("SPH_MP_PB"))
+        {
+            // "tic[,floor]": per-particle background (the default, floor 5 kPa);
+            // a number: a constant one
+            const bool tic = strncmp(e, "tic", 3) == 0;
+            const char* v = tic ? (e[3] == ',' ? e + 4 : nullptr) : e;
+            double x = tic ? 5000.0 : 0.0;
+            bool ok = tic ? (e[3] == '\0' || e[3] == ',') : true;
+            if (ok && v)
+            {
+                char* end = nullptr;
+                x = strtod(v, &end);
+                ok = !(end == v || *end != '\0' || !(x >= 0.0 && x <= 1e8));
+            }
+            if (!ok)
+            {
+                fprintf(stderr, "SPH_MP_PB expects a pressure in [0, 1e8] Pa or tic[,floor] "
+                                "(got '%s')\n", e);
+                return 2;
+            }
+            if (tic) { g_mp.pb_tic = 1; g_mp.pb_floor = x; }
+            else     { g_mp.pb_tic = 0; g_mp.pb_mom = x; }
+        }
+        if (const char* e = getenv("SPH_C_LIQ"))
+        {
+            if (atof(e) != (double)SPH_C0)
+            {
+                fprintf(stderr, "SPH_C_LIQ must equal the build's c0 (%.0f m/s): the walls, the "
+                                "solid coupling and the single-phase paths are compiled against it\n",
+                        (double)SPH_C0);
+                return 2;
+            }
+        }
+        if (const char* e = getenv("SPH_CAV_RP"))
+        {
+            g_mp.cav_rp = flag(e) ? 1 : 0;
+            if (g_mp.cav_rp)
+            {
+                double v[4] = { g_mp.cav_n0, g_mp.cav_cv, g_mp.cav_cc, g_mp.alpha_nuc };
+                const int n = sscanf(e, "%*d,%lf,%lf,%lf,%lf", &v[0], &v[1], &v[2], &v[3]);
+                (void)n;
+                if (!(v[0] > 0.0 && v[1] > 0.0 && v[2] > 0.0 && v[3] > 0.0 && v[3] < 0.5))
+                {
+                    fprintf(stderr, "SPH_CAV_RP expects \"1[,n0[,Cv[,Cc[,alpha_nuc]]]]\" with "
+                                    "n0, Cv, Cc > 0 and 0 < alpha_nuc < 0.5\n");
+                    return 2;
+                }
+                g_mp.cav_n0 = v[0]; g_mp.cav_cv = v[1]; g_mp.cav_cc = v[2]; g_mp.alpha_nuc = v[3];
+            }
+        }
+        if (const char* e = getenv("SPH_TVF"))
+        {
+            g_mp.tvf = flag(e) ? 1 : 0;
+            if (g_mp.tvf && strchr(e, ',') != nullptr)
+            {
+                double pb = 0.0;
+                if (sscanf(e, "%*d,%lf", &pb) != 1 || !(pb > 0.0))
+                {
+                    fprintf(stderr, "SPH_TVF expects \"0\", \"1\" or \"1,p_b\" with p_b > 0 Pa\n");
+                    return 2;
+                }
+                g_mp.tvf_pb = pb;
+            }
+        }
+        if (const char* e = getenv("SPH_PHASE_REPORT"))
+        {
+            const int k = atoi(e);
+            if (k < 500 || k % 500 != 0)
+            {
+                fprintf(stderr, "SPH_PHASE_REPORT must be a positive multiple of 500 steps\n");
+                return 2;
+            }
+            g_mp_report = k;
+        }
+        if (g_mp.on && getenv("SPH_P_VAP") == nullptr)
+        {
+            // the liquid's floor is the vapour pressure of water at 20 C, in
+            // gauge: 2339 Pa absolute.  SPH_P_VAP=0 brings back the p >= 0 clamp
+            // (and no vapour).
+            g_p_vap = 2339.0 - g_mp.p_atm;
+            if (getenv("SPH_RHO_MIN") == nullptr) g_rho_min = 1000.0 + g_p_vap / (SPH_C0 * SPH_C0);
+            apply_cavitation();
+            printf("[phase] vapour pressure 2339 Pa abs = %.0f Pa gauge (SPH_P_VAP to change, "
+                   "0 = no vapour)\n", g_p_vap);
+        }
+        if (g_mp.on)
+        {
+            const char* why = nullptr;
+            if (sph_cav_mode)             why = "SPH_CAV (the vacuum model; the multi-phase liquid carries its own vapour)";
+            else if (g_cav_alpha || g_cav_bc) why = "SPH_CAV_ALPHA / SPH_CAV_BC (single-phase cavity experiments)";
+            else if (getenv("SPH_RANKS")) why = "SPH_RANKS (the model is single-GPU)";
+            else if (!sph_fast_fluid_loop) why = "SPH_LITERALFLUID (the literal pass 1 has no multi-phase form)";
+            else if (g_wall_dbp)          why = "SPH_WALL_BC=dbp (a boundary particle carries a water density; use adami or legacy)";
+            if (why)
+            {
+                fprintf(stderr, "SPH_PHASE3 cannot run with %s\n", why);
+                return 2;
+            }
+        }
+        if (const char* e = getenv("SPH_PENALTY"))
+        {
+            g_penalty = flag(e) ? 1 : 0;
+            g_penalty_scale = 1.0;
+            if (g_penalty && strchr(e, ',') != nullptr
+                && (sscanf(e, "%*d,%lf", &g_penalty_scale) != 1 || !(g_penalty_scale > 0.0)))
+            {
+                fprintf(stderr, "SPH_PENALTY expects \"1[,scale]\" with scale > 0\n");
+                return 2;
+            }
+        }
+        if (const char* e = getenv("SPH_WALL_N")) g_wall_n = flag(e) ? 1 : 0;
+        if (const char* e = getenv("SPH_REINIT_EVERY"))
+        {
+            const int k = atoi(e);
+            if (k < 0)
+            {
+                fprintf(stderr, "SPH_REINIT_EVERY must be >= 0 steps (0 = off)\n");
+                return 2;
+            }
+            if (k > 0 && getenv("SPH_RANKS"))
+            {
+                fprintf(stderr, "SPH_REINIT_EVERY is single-GPU only (unset SPH_RANKS)\n");
+                return 2;
+            }
+            g_reinit_every = k;
+            if (k > 0)
+                printf("[phase] Shepard filter of the liquid density every %d steps\n", k);
+        }
+        if ((g_penalty || g_wall_n) && (sph_cav_mode || !sph_fast_fluid_loop))
+        {
+            fprintf(stderr, "SPH_PENALTY / SPH_WALL_N cannot run with SPH_CAV or SPH_LITERALFLUID\n");
+            return 2;
+        }
+        sph_set_phase3(g_mp);
+        sph_set_penalty(g_penalty, SPH_HSML, g_penalty_scale);
+        sph_set_wall_n(g_wall_n);
+        if (g_penalty)
+            printf("[bc] Zhang (2022) penalty on solid boundaries: 0.01 hs/hf x %.3g\n", g_penalty_scale);
+        if (g_wall_n)
+            printf("[bc] wall-normal Riemann + no-suction ghost (Zhang 2022 Eq. 15-17)\n");
     }
 
     const bool want_f32 = (prec == PREC_FP32);

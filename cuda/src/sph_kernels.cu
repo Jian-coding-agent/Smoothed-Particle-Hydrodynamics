@@ -147,96 +147,151 @@ __device__ double sph_cav_seed_r = 0.045;
 __device__ double sph_cav_tau = 2e-4;
 // Variable-h cap: h_i/h0 in [1/cap, cap]; the grid cell is 3*h0*cap.
 __device__ double sph_h_cap = 1.5;
+
 // ---------------------------------------------------------------------------
-// Three-phase model (docs/THREEPHASE_PUMP.md).  All of it is inert while
-// sph_phase3 == 0: the EOS, the Riemann solver and the density floors keep the
-// exact single-phase expressions, so every shipped deck stays byte-identical.
-//   c_liq/c_gas : sound speed per phase (default both = SPH_C0, i.e. the
-//                 "same c" multi-phase of Zhang et al. 2022; the dt is unchanged)
-//   rho_vap     : saturated vapour density of the HEM liquid phase
-//   p_min_gas   : gas pressure floor (Pa gauge; -100 kPa is a deep vacuum)
+// Multi-phase model (SPH_PHASE3): liquid water with a vapour volume fraction
+// (itype 2) and air (itype 3).  The algorithm is summarised in sph.h and set out
+// in review/Claude/MULTIPHASE-2026-12-08.md.  Nothing below is read unless the
+// host turned the model on: every kernel that uses it takes a template switch,
+// and the single-phase instantiations are the code from before the model.
 // ---------------------------------------------------------------------------
-__device__ int    sph_phase3_dev = 0;
-// Zhang et al. (2022) Eq. (20)-(22): penalty force between a fluid particle and
-// a solid boundary.  Off by default; sph_penalty_c is the (1-beta)^2 0.01 hs/hf
-// coefficient and sph_penalty_invhs is 1/hs.
+int    sph_phase3 = 0;                   // host mirror (launchers, checkpoint flag)
+int    sph_wallx_host = 0;               // host mirror: SPH_WALL_N or SPH_PENALTY
+__device__ int    sph_mp_on   = 0;
+__device__ double sph_mp_cl   = SPH_C0;  // liquid sound speed
+__device__ double sph_mp_patm = 101325.0;// absolute ambient pressure (the gauge zero)
+__device__ double sph_mp_gam  = 1.0;     // polytropic exponent of the gas
+__device__ double sph_mp_clin = 0.0;     // > 0: linear gas EOS c^2 (rho - rho0)
+__device__ double sph_mp_rhov = 0.0173;  // saturated vapour density
+__device__ double sph_mp_amax = 0.5;     // largest vapour fraction of a particle
+__device__ double sph_mp_relax = 0.0;    // exp(-dt/tau): relaxation transfer factor
+__device__ int    sph_mp_rp   = 0;       // 1 = Schnerr-Sauer transfer rate
+__device__ double sph_mp_rbk  = 0.0;     // 3/(4 pi n0): R_B^3 = rbk alpha/(1-alpha)
+__device__ double sph_mp_cv   = 1.0;     // vaporisation coefficient
+__device__ double sph_mp_cc   = 1.0;     // condensation coefficient
+__device__ double sph_mp_anuc = 4.19e-5; // nucleation volume fraction
+__device__ int    sph_mp_tvf  = 0;       // light-phase transport velocity
+__device__ double sph_mp_pb   = 0.0;     // its background pressure p_b [Pa]
+__device__ double sph_mp_isig = 0.0;     // 1/sigma0, the lattice number density
+__device__ double sph_mp_dp   = 1000.0;  // p_i < p_vap + dp counts as cavitating
+__device__ int    sph_mp_open = 1;       // 0: the liquid has no open surface, every void is vapour
+__device__ double sph_mp_pbm  = 101325.0;// constant background of the momentum equation (sph_mp_pbt == 0)
+__device__ int    sph_mp_pbt  = 1;       // 1: per-particle background max(0, pfl - p_i) (TIC)
+__device__ double sph_mp_pfl  = 5000.0;  // its floor of the effective pressure
+// Zhang et al. (2022) wall extras, compiled into their own pass-1 instantiation
+// (XM bit 2): the fluid-solid Riemann along the wall normal with a no-suction
+// ghost (Eq. 15-17, SPH_WALL_N) and the penalty force (Eq. 20-22, SPH_PENALTY).
+// sph_penalty_c is the 0.01 hs/hf coefficient, sph_penalty_invhs is 1/hs.
+__device__ int    sph_wall_n = 0;
 __device__ int    sph_penalty_on = 0;
 __device__ double sph_penalty_c = 0.01;
 __device__ double sph_penalty_invhs = 200.0;   // 1/hs for hs = 5 mm
-// L2 (Rezavand 2020 Eq. 11-12): transport-velocity formulation for the light
-// phase.  sph_tvf_pb is the background pressure p_b = 4 rho0 c0^2 used by the
-// advection-velocity correction.
-__device__ int    sph_tvf_on = 0;
-// L3 (Z22 Eq. 15-17): the fluid-solid Riemann uses the WALL NORMAL n_a and the
-// ghost pressure is floored so that a wall cannot pull the fluid (max(0, .)).
-__device__ int    sph_wall_n = 0;
-int               sph_tvf_host = 0;            // host mirror read by the launcher
-__device__ double sph_tvf_pb = 11059.2;        // 4 * 1.2 * 48^2
-__device__ double sph_c_liq    = 48.0;
-__device__ double sph_c_gas    = 48.0;
-__device__ double sph_rho_vap  = 0.017;
-__device__ double sph_p_min_gas = -100000.0;
-// Cavitation (liquid <-> vapour): the largest vapour volume fraction a liquid
-// particle may carry, and the relaxation time of the phase change.  alpha is a
-// per-particle state: the continuity equation gives the mixture density, the
-// EOS gives p (a plateau at p_vap below the saturation density), and alpha
-// relaxes toward its equilibrium value at that density.
-__device__ double sph_alpha_max = 0.5;
-__device__ double sph_cav_tau3  = 1.0e-4;
-// L6 (literature route 2): Schnerr-Sauer source + nucleation seed.
-//   mdot = sign(p_vap-p) Cd (3 rho_v rho_l/(rho Rb)) sqrt(2/3 |p_vap-p|/rho_l)
-//          * max(alpha(1-alpha), alpha_min(1-alpha))
-//   Dalpha/Dt = mdot/rho_v, and the volume created by the vapour expands the
-//   parcel (rho *= 1/(1+dalpha)).  Rb follows from alpha and the bubble number
-//   density n0:  Rb = (3 alpha/(4 pi n0 (1-alpha)))^(1/3), floored at Rb_min.
-__device__ int    sph_cav_rp   = 0;
-__device__ double sph_alpha_min = 1.0e-4;
-__device__ double sph_rb_min   = 1.0e-6;
-__device__ double sph_cav_cd   = 0.02;   // ZGB C_e (vaporisation)
-__device__ double sph_cav_n0   = 1.0e10;
 
-// Density floor of one particle: the liquid keeps SPH_RHO_MIN exactly (so the
-// shipped decks are unchanged), the gas is floored just under its own rho0.
+// Gas EOS, gauge pressure: the ideal gas p = p_atm ((rho/rho0)^gamma - 1), whose
+// sound speed is c^2 = gamma (p + p_atm)/rho (isothermal, gamma = 1: c^2 =
+// p_atm/rho0, 290.6 m/s for air at 1.2 kg/m3); or, with SPH_C_GAS, the linear
+// weakly compressible form c^2 (rho - rho0) of Rezavand et al. (2020).
 template <class Real>
-__device__ __forceinline__ Real sph_rho_floor(const SphPtrsT<Real>& s, int i)
+__device__ __forceinline__ void sph_mp_gas_eos(Real rho, Real rho0, Real& p, Real& c)
 {
-    if (sph_phase3_dev != 0)
+    if (sph_mp_clin > 0.0)
     {
-        if (sph_is_gas(s, i)) return Real(0.96) * s.rho0[i];
-        // A cavitating liquid has to be allowed to expand past the saturation
-        // density, otherwise the floor itself holds p above p_vap and no vapour
-        // can form (that is why SPH_CAV needed SPH_CAV_RHOMIN).
-        if (sph_p_vap < 0.0 && i < s.d.ntotal)
-        {
-            const Real cl = Real(sph_c_liq);
-            const Real rsat = s.rho0[i] + Real(sph_p_vap) / (cl * cl);
-            const Real rv = Real(sph_rho_vap);
-            return rsat - Real(sph_alpha_max) * (rsat - rv);
-        }
+        const Real cg = Real(sph_mp_clin);
+        p = cg * cg * (rho - rho0);
+        c = cg;
+        return;
     }
-    return Real(sph_rho_min);
+    const Real pa = Real(sph_mp_patm);
+    const Real ratio = rho / rho0;
+    if (sph_mp_gam == 1.0)
+    {
+        p = pa * (ratio - Real(1.0));
+        c = sqrt(pa / rho0);
+    }
+    else
+    {
+        const Real g = Real(sph_mp_gam);
+        const Real pr = pow(ratio, g);
+        p = pa * (pr - Real(1.0));
+        c = sqrt(g * pa * pr / rho);
+    }
 }
 
-// Equilibrium vapour volume fraction at the current density (linear volume
-// additivity: rho = (1-alpha) rho_l + alpha rho_v with rho_l at p = p_vap, i.e.
-// rho_sat).  Zero for an un-expanded liquid, so nothing changes without p_vap.
+// Liquid EOS of the homogeneous liquid-vapour mixture.  A particle of density
+// rho (mass over volume) holds the vapour fraction alpha at the saturated vapour
+// density, so its liquid is at rho_l = (rho - alpha rho_v)/(1 - alpha) and
+//     p = c_l^2 (rho_l - rho0),  floored at p_vap,
+// with the frozen mixture sound speed c = c_l/sqrt(1 - alpha).  For alpha = 0
+// this is the single-phase EOS (rho0 = 1000) bit for bit.  praw is the pressure
+// before the floor: below p_vap the liquid is in tension and vaporises.
 template <class Real>
-__device__ __forceinline__ Real sph_alpha_eq(const SphPtrsT<Real>& s, int i)
+__device__ __forceinline__ Real sph_mp_liq_praw(Real rho, Real rho0, Real a)
 {
-    // A free-surface particle sits at 1 atm, not at p_vap: its truncated support
-    // leaves it a few kPa below zero, and cavitation there would be spurious.
-    // SurFD is the previous step's surface field (0 at t = 0, hence the test).
-    if (s.SurFD[i] != Real(0.0) && fabs(s.SurFD[i]) < Real(2.5)) return Real(0.0);
-    const Real cl = Real(sph_c_liq);
-    const Real rsat = s.rho0[i] + Real(sph_p_vap) / (cl * cl);
-    const Real r = s.rho[i];
-    if (r >= rsat) return Real(0.0);
-    const Real rv = Real(sph_rho_vap);
-    Real a = (rsat - r) / (rsat - rv);
-    const Real amax = Real(sph_alpha_max);
-    if (a > amax) a = amax;
-    return (a < Real(0.0)) ? Real(0.0) : a;
+    const Real cl = Real(sph_mp_cl);
+    const Real rl = (a > Real(0.0)) ? (rho - a * Real(sph_mp_rhov)) / (Real(1.0) - a) : rho;
+    return cl * cl * (rl - rho0);
 }
+
+// The density of a particle whose liquid sits at the saturation pressure, and
+// the vapour fraction at which a particle of density rho has p = p_vap:
+//     rho = (1 - alpha) rho_sat + alpha rho_v   ->   alpha_eq.
+template <class Real>
+__device__ __forceinline__ Real sph_mp_rho_sat(Real rho0)
+{
+    const Real cl = Real(sph_mp_cl);
+    return rho0 + Real(sph_p_vap) / (cl * cl);
+}
+template <class Real>
+__device__ __forceinline__ Real sph_mp_alpha_eq(Real rho, Real rsat)
+{
+    Real a = (rsat - rho) / (rsat - Real(sph_mp_rhov));
+    const Real amax = Real(sph_mp_amax);
+    if (a > amax) a = amax;
+    return (a > Real(0.0)) ? a : Real(0.0);
+}
+
+// Pressure, sound speed and smoothing length of fluid particle i from its
+// density (and vapour fraction).  The smoothing length uses the particle's own
+// rest density, so the gas at rest keeps h0.
+template <class Real>
+__device__ __forceinline__ void sph_mp_state(SphPtrsT<Real>& s, int i)
+{
+    const Real r = s.rho[i], r0 = s.rho0[i];
+    Real p, c;
+    if (sph_is_gas(s, i))
+    {
+        sph_mp_gas_eos(r, r0, p, c);
+    }
+    else
+    {
+        // The liquid holds any pressure down to p_vap: below the ambient is
+        // physical here (a siphon, the pump eye, water hanging under a lid).
+        // A surface particle with no neighbour beyond it (truncated support,
+        // |SurF| < 2.5, the previous pass 1) that carries no vapour borders
+        // the atmosphere the deck left implicit, and keeps the single-phase
+        // free surface p >= 0 against the tensile instability -- unless the
+        // deck has no open liquid surface (SPH_MP_OPEN=0), where every void is
+        // vapour.  Next to gas, walls or other liquid the support is full.
+        const Real a = s.alpha[i];
+        p = sph_mp_liq_praw(r, r0, a);
+        Real pmin = Real(sph_p_vap);
+        const Real sf = s.SurFD[i];
+        if (sph_mp_open != 0 && a == Real(0.0) && fabs(sf) < Real(2.5) && pmin < Real(0.0))
+            pmin = Real(0.0);
+        if (p < pmin) p = pmin;
+        c = Real(sph_mp_cl) / sqrt(Real(1.0) - a);
+    }
+    s.p[i] = p;
+    s.c[i] = c;
+    s.irho[i] = Real(1.0) / r;
+    Real hh = Real(SPH_HSML) * pow(r0 / r, Real(1.0 / 3.0));
+    const Real hmax = Real(SPH_HSML) * Real(sph_h_cap);
+    const Real hmin = Real(SPH_HSML) / Real(sph_h_cap);
+    if (hh > hmax) hh = hmax;
+    if (hh < hmin) hh = hmin;
+    s.h[i] = hh;
+}
+
 __device__ void*  sph_torq_ptr = nullptr;
 // Copy of the rotor particles' surface normals at t = 0 (vecn is computed
 // once at init from the initial geometry; a rotating wall needs its normal
@@ -759,27 +814,6 @@ __device__ __forceinline__ Real sph_pressure_eos(Real rho, Real C0)
     return p;
 }
 
-// ---------------------------------------------------------------------------
-// Phase-aware EOS of particle i.  With sph_phase3 == 0, or for any particle of
-// the liquid phase, this is the expression above with the liquid sound speed, so
-// the single-phase decks keep their bits.  The gas phase has its own rho0 (the
-// deck's rho0 column) and its own pressure floor.
-// ---------------------------------------------------------------------------
-template <class Real>
-__device__ __forceinline__ Real sph_pressure_eos_i(const SphPtrsT<Real>& s, int i)
-{
-    const Real rho = s.rho[i];
-    if (sph_phase3_dev != 0 && sph_is_gas(s, i))
-    {
-        const Real cg = Real(sph_c_gas);
-        Real p = cg * cg * (rho - s.rho0[i]);
-        const Real pg = Real(sph_p_min_gas);
-        if (p < pg) p = pg;
-        return p;
-    }
-    return sph_pressure_eos<Real>(rho, Real(sph_c_liq));
-}
-
 // A wall ghost must not carry tension either: at a dry wall / free surface the
 // hydrostatic (and rotating-wall) extrapolation can give p_g < 0, which makes
 // the Riemann pressure PM negative and lets the wall *pull* the fluid.  The
@@ -883,164 +917,17 @@ __device__ __forceinline__ void sph_cav_complete(bool classV, bool vap_iface, Re
 }
 
 // ---------------------------------------------------------------------------
-// Density reinitialisation (Shepard filter over same-phase neighbours).
-//
-// A fluid particle that is surrounded by fewer neighbours than a full kernel
-// support -- spray, the loose layer a falling jet leaves on a pool (pump C38),
-// the gas next to a moving interface -- has a density that the continuity
-// equation cannot recover on its own: nothing pulls it back to rho0, and the
-// solver then treats loose water as bulk water.  The one-shot cure is the
-// Shepard estimate of the reference density
-//
-//     rho_i <- sum_j m_j W_ij / sum_j (m_j / rho0_j) W_ij      (same phase only)
-//
-// which is applied every SPH_REINIT_EVERY steps (0 = off, the default, so the
-// shipped single-phase decks keep their bits).  The kernel normalisation cancels
-// in the ratio, so only the kernel shape matters.
-//
-// A cavitating liquid particle is skipped: its density deficit IS the vapour
-// volume (docs/THREEPHASE_PUMP.md sec. 5), and the filter would press it back to
-// rho0 and erase the cavity.
-// ---------------------------------------------------------------------------
-template <class Real>
-__global__ void k_density_reinit(SphPtrsT<Real> s)
-{
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= s.d.ntotal) return;
-    const bool gas = sph_is_gas(s, p);
-    if (!gas && s.alpha[p] > Real(0.0)) return;
-
-    const Real invh = sph_inv_h<Real>();
-    const Real HS   = Real(SPH_HSML);
-    const Real C5   = Real(-5.0) * sph_wq_coe<Real>();
-    const Real xp0 = s.x[p], xp1 = s.x[N + p], xp2 = s.x[2 * N + p];
-
-    Real num = Real(0.0), den = Real(0.0);
-    sph_neigh2(s, p, xp0, xp1, xp2, [&](int q, Real, Real, Real, Real r2)
-    {
-        const Real tq = s.itype[q];
-        if (tq <= Real(0.0)) return;                       // fluid particles only
-        if ((tq > Real(2.5)) != gas) return;               // same phase only
-        const Real dr = sqrt(r2 + Real(0.0000000000001));
-        const Real qk = dr * invh;
-        const Real tt = Real(2.0) - qk;
-        const Real wc = (qk <= Real(2.0)) ? C5 * qk * (tt * tt * tt) : Real(0.0);
-        if (wc == Real(0.0)) return;
-        num += s.mass[q] * wc;
-        den += (s.mass[q] / s.rho0[q]) * wc;
-    });
-    if (den > Real(0.0)) s.rho[p] = num / den;
-    (void)HS;
-}
-
-// ---------------------------------------------------------------------------
-// L1 (docs/MULTIPHASE_LITERATURE.md): the LIGHT phase gets its density from the
-// particle summation, not from the continuity equation --
-//     rho_i = m_i * sum_j W_ij                                  (Rezavand 2020 Eq. 4)
-// i.e. the gas density is read off the local particle number density, so it
-// responds to compression the same way the configuration does (Z22 Eq. 10 is the
-// sigma/sigma0 normalised form of the same idea).  The heavy phase keeps the
-// continuity equation.
-//
-// The self term W(0) is included (the neighbour walk skips q == p).  Wall and
-// dummy particles take part: their kernel values are what keeps the sum from
-// collapsing at a solid boundary.
-// ---------------------------------------------------------------------------
-template <class Real>
-__global__ void k_gas_density(SphPtrsT<Real> s)
-{
-    const int p = blockIdx.x * blockDim.x + threadIdx.x;
-    if (p >= s.d.ntotal) return;
-    if (!sph_is_gas(s, p)) return;
-    const Real invh = sph_inv_h<Real>();
-    const Real xp0 = s.x[p], xp1 = s.x[N + p], xp2 = s.x[2 * N + p];
-    Real sum = sph_kernel_q<Real>(Real(0.0));
-    sph_neigh2(s, p, xp0, xp1, xp2, [&](int, Real, Real, Real, Real r2)
-    {
-        const Real dr = sqrt(r2 + Real(0.0000000000001));
-        sum += sph_kernel_q<Real>(dr * invh);
-    });
-    Real r = s.mass[p] * sum;
-    // Density floor, the same one k_update_fluid applies to the light phase
-    // (0.96 rho0).  The summation has to repeat it because it overwrites the
-    // value the continuity update floored: an isolated gas particle -- one
-    // that squeezed into the wall lattice or was thrown out of the tank --
-    // sums to m W(0) only, rho ~ 0.15 kg/m3 instead of 1.2, and the EOS turns
-    // that into p = -2.4 kPa, which then pulls the neighbouring water through
-    // the interface Riemann.  Flooring keeps it at p >= -110 Pa.
-    const Real rmin = Real(0.96) * s.rho0[p];
-    s.rho[p] = (r < rmin) ? rmin : r;
-}
-
-// ---------------------------------------------------------------------------
-// L2: transport-velocity formulation for the light phase (Rezavand 2020 Eq. 11).
-//
-//   vt = v - 2 p_b dt * sum_j m_j/(rho_i rho_j) gradW_ij        (Eq. 11)
-//   A  = rho v (x) (vt - v)                                     (Eq. 12)
-//   x += dt (vt - v)      -- k_update_pos already added dt*v, so only the
-//                            correction is applied here
-//
-// The background-pressure sum vanishes in a complete, uniform support and
-// pushes the particle where the support is truncated, which is what keeps the
-// light phase from collapsing into the wall / opening voids.
-// ---------------------------------------------------------------------------
-template <class Real>
-__global__ void k_tvf_update(SphPtrsT<Real> s)
-{
-    const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= s.d.ntotal) return;
-    if (!sph_is_gas(s, i)) return;
-    const Real invh = sph_inv_h<Real>();
-    const Real C5   = Real(-5.0) * sph_wq_coe<Real>();
-    const Real xp0 = s.x[i], xp1 = s.x[N + i], xp2 = s.x[2 * N + i];
-    const Real rhoi = s.rho[i], irhoi = s.irho[i];
-    const Real dt = Real(SPH_DT);
-
-    Real b0 = Real(0.0), b1 = Real(0.0), b2 = Real(0.0);
-    sph_neigh2(s, i, xp0, xp1, xp2, [&](int q, Real d0, Real d1, Real d2, Real r2)
-    {
-        if (s.itype[q] == Real(0.0)) return;
-        const Real dr = sqrt(r2 + Real(0.0000000000001));
-        const Real pinv = Real(1.0) / dr;
-        const Real qk = dr * invh;
-        const Real tt = Real(2.0) - qk;
-        const Real wc = (qk <= Real(2.0)) ? C5 * qk * (tt * tt * tt) : Real(0.0);
-        const Real f = s.mass[q] * s.irho[q] * irhoi;      // m_j / (rho_i rho_j)
-        b0 += f * (wc * (d0 * pinv));
-        b1 += f * (wc * (d1 * pinv));
-        b2 += f * (wc * (d2 * pinv));
-    });
-
-    const Real pb2 = Real(2.0) * Real(sph_tvf_pb) * dt;
-    const Real v0 = s.vx[i], v1 = s.vx[N + i], v2 = s.vx[2 * N + i];
-    const Real t0 = v0 - pb2 * b0;
-    const Real t1 = v1 - pb2 * b1;
-    const Real t2 = v2 - pb2 * b2;
-    s.vt[i] = t0; s.vt[N + i] = t1; s.vt[2 * N + i] = t2;
-
-    const Real du0 = t0 - v0, du1 = t1 - v1, du2 = t2 - v2;
-    Real* A = s.Atr;
-    A[(0 * 3 + 0) * N + i] = rhoi * v0 * du0; A[(0 * 3 + 1) * N + i] = rhoi * v0 * du1; A[(0 * 3 + 2) * N + i] = rhoi * v0 * du2;
-    A[(1 * 3 + 0) * N + i] = rhoi * v1 * du0; A[(1 * 3 + 1) * N + i] = rhoi * v1 * du1; A[(1 * 3 + 2) * N + i] = rhoi * v1 * du2;
-    A[(2 * 3 + 0) * N + i] = rhoi * v2 * du0; A[(2 * 3 + 1) * N + i] = rhoi * v2 * du1; A[(2 * 3 + 2) * N + i] = rhoi * v2 * du2;
-
-    s.x[i]         += dt * du0;
-    s.x[N + i]     += dt * du1;
-    s.x[2 * N + i] += dt * du2;
-}
-
-// ---------------------------------------------------------------------------
 // step 2.0 : SurFD := SurF ; p := c0^2 (rho-1000) clamped at p_vap (0 = legacy)
 //            (SPH_CAV: at p_cav for liquid that cannot see air, sph_p_expanded)
 // ---------------------------------------------------------------------------
-template <class Real>
+template <class Real, bool MP = false>
 __global__ void k_prepare(SphPtrsT<Real> s)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= s.d.num) return;
     const Real C0 = Real(SPH_C0);
     s.SurFD[i] = s.SurF[i];
-    s.p[i] = sph_pressure_eos_i<Real>(s, i);
+    s.p[i] = sph_pressure_eos<Real>(s.rho[i], C0);
     if (sph_cav_on != 0 && i < s.d.ntotal && s.rho[i] < Real(1000.0))
         s.p[i] = sph_p_expanded(s, i, C0 * C0 * (s.rho[i] - Real(1000.0)));
     // Alpha cavity marker: blend a seeded cavity particle toward p_vap.  The
@@ -1085,17 +972,121 @@ __global__ void k_prepare(SphPtrsT<Real> s)
         s.h[i] = Real(SPH_HSML);
     }
 
-    // Three-phase: the sound speed the impedance Riemann solver uses.  The gas
-    // takes its own; the liquid its own, except that a cavitating particle is
-    // soft (p is on the p_vap plateau) and gets a fraction of it.  With
-    // sph_phase3 == 0 nothing reads s.c, so the store is inert.
-    if (sph_phase3_dev != 0 && i < s.d.ntotal)
+    // Multi-phase: the fluid particles take the EOS of their phase instead (the
+    // gas is refreshed once more by k_gas_density after the cell sort, from the
+    // particle summation).  Walls and solids keep the lines above.
+    if constexpr (MP)
     {
-        if (sph_is_gas(s, i)) s.c[i] = Real(sph_c_gas);
-        else s.c[i] = (s.alpha[i] > Real(0.0)) ? Real(0.1) * Real(sph_c_liq)
-                                               : Real(sph_c_liq);
+        if (i < s.d.ntotal) sph_mp_state(s, i);
     }
-    else s.c[i] = Real(sph_c_liq);
+}
+
+// ---------------------------------------------------------------------------
+// Multi-phase: the gas density from the particle number density,
+//     rho_i = rho0_i sigma_i / sigma0,     sigma_i = sum_j W_ij  (j = i included),
+// Rezavand et al. (2020) Eq. (4).  sigma0 is the same sum over the deck's lattice,
+// so a gas at rest on the lattice reads exactly rho0 (the plain m sum W is 0.3 %
+// high at 3 dx support, 300 Pa in the isothermal gas).  Every particle counts:
+// liquid, gas, walls and solids share the lattice, so the sum is complete next
+// to the liquid and the walls.  Where the support is truncated (|SurF| < 2.5 at
+// the end of the previous pass 1, or a fluid neighbour's) the gas borders the
+// atmosphere and the missing neighbours are not an expansion: there the density
+// is not let below rho0, the counterpart of the liquid's p >= 0 free surface.
+// SurF = 0 is an empty support and counts as truncated: an isolated gas
+// particle would otherwise sum to its self term alone, 0.148 kg/m3 (-88.8 kPa),
+// and take that into its first contact (a one-step pull of ~10^7 m/s^2).  At
+// t = 0, before any pass 1, every SurF is 0, so for that one step every gas
+// particle is held at >= rho0 and every multi-phase support counts as
+// truncated (the deck's own state; no effect at rest).
+//   A gas must not border a void over a large area (review L11).  Per unit
+// mass a pressure of a few Pa is 30 g for air, while its weight is 0.06 Pa a
+// row, so the free surface of an air layer is not held: with this floor its
+// acoustic noise is rectified (compressions push the rows out, nothing pulls
+// them back), and with continuity densities there instead the surface goes
+// tensile-unstable.  Measured: the air of an open-topped box rose 0.07 m in
+// 0.08 s either way.  Close every gas region with walls.
+// Runs after the cell sort and before pass 1, and refreshes p, c, 1/rho and h.
+// ---------------------------------------------------------------------------
+template <class Real>
+__global__ void k_gas_density(SphPtrsT<Real> s)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.d.ntotal) return;
+    if (!sph_is_gas(s, i)) return;
+    const Real xp0 = s.x[i], xp1 = s.x[N + i], xp2 = s.x[2 * N + i];
+    const Real invh = sph_inv_h<Real>();
+    // W = wcoe (2-q)^4 (1+2q), q = r/h, h = 1.5 hsml: the Wendland C2 kernel
+    // whose derivative pass 1 uses (sph_wq_coe)
+    // A truncated support (p or a fluid neighbour at |SurFD| < 2.5, as in pass 1)
+    // is not taken below rho0 (above).
+    Real sig = Real(16.0);                                   // j = i: (2-0)^4
+    bool nearv = false;
+    sph_neigh2(s, i, xp0, xp1, xp2, [&](int q, Real, Real, Real, Real r2)
+    {
+        if (s.itype[q] == Real(0.0)) return;
+        const Real qk = sqrt(r2) * invh;
+        if (qk >= Real(2.0)) return;
+        const Real tt = Real(2.0) - qk;
+        sig += (tt * tt) * (tt * tt) * (Real(1.0) + Real(2.0) * qk);
+        if (s.itype[q] > Real(0.0))
+        {
+            if (fabs(s.SurFD[q]) < Real(2.5)) nearv = true;      // 0: empty support
+        }
+    });
+    const Real hk   = Real(1.5) * Real(SPH_HSML);
+    const Real wcoe = Real(21.0) / (Real(256.0) * Real(SPH_PI_) * hk * hk * hk);
+    const Real r0 = s.rho0[i];
+    Real r = r0 * (sig * wcoe) * Real(sph_mp_isig);
+    if ((nearv || fabs(s.SurFD[i]) < Real(2.5)) && r < r0) r = r0;
+    s.rho[i] = r;
+    sph_mp_state(s, i);
+}
+
+// ---------------------------------------------------------------------------
+// Shepard filter of the liquid density (SPH_REINIT_EVERY):
+//     rho_i <- sum_j m_j W_ij / sum_j (m_j / rho_j) W_ij,   j over the liquid, j = i included.
+// Pass a writes the filtered value into drhodt, which nothing reads between the
+// update and the next pass 1 (that pass rewrites it); pass b copies it back.  So
+// no thread reads a density another thread has already replaced.  The gas is
+// left alone (its density is a summation already), and so are walls and solids.
+// A particle whose liquid support is not full (sum_j (m_j/rho_j) W_ij below
+// 0.995: the two rows at a free surface, at the gas or at a wall) keeps its
+// density: there the filter averages over the deeper side only and compresses
+// the surface (measured: the resting water of the rest case sank 0.06 mm in
+// 0.2 s at one filter every 20 steps).
+// ---------------------------------------------------------------------------
+template <class Real>
+__global__ void k_density_reinit_a(SphPtrsT<Real> s)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.d.ntotal) return;
+    if (!sph_is_liq(s, i)) return;
+    const Real xp0 = s.x[i], xp1 = s.x[N + i], xp2 = s.x[2 * N + i];
+    const Real invh = sph_inv_h<Real>();
+    Real num = s.mass[i] * Real(16.0);
+    Real den = s.mass[i] / s.rho[i] * Real(16.0);
+    sph_neigh2(s, i, xp0, xp1, xp2, [&](int q, Real, Real, Real, Real r2)
+    {
+        if (!sph_is_liq(s, q)) return;
+        const Real qk = sqrt(r2) * invh;
+        if (qk >= Real(2.0)) return;
+        const Real tt = Real(2.0) - qk;
+        const Real w = (tt * tt) * (tt * tt) * (Real(1.0) + Real(2.0) * qk);
+        num += s.mass[q] * w;
+        den += s.mass[q] / s.rho[q] * w;
+    });
+    const Real hk   = Real(1.5) * Real(SPH_HSML);
+    const Real wcoe = Real(21.0) / (Real(256.0) * Real(SPH_PI_) * hk * hk * hk);
+    s.drhodt[i] = (den * wcoe < Real(0.995)) ? s.rho[i] : num / den;
+}
+template <class Real>
+__global__ void k_density_reinit_b(SphPtrsT<Real> s)
+{
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= s.d.ntotal) return;
+    if (!sph_is_liq(s, i)) return;
+    s.rho[i] = s.drhodt[i];
+    if (sizeof(Real) < sizeof(double)) s.rhoc[i] = Real(0.0);   // fp32 carry
 }
 
 // ---------------------------------------------------------------------------
@@ -1266,14 +1257,8 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid(SphPtrsT<Real> s)
             Real aw0, aw1, aw2;
             sph_wall_accel<Real, RAMP>(s, q, aw0, aw1, aw2);
             PL   = pi_;
-            // L3: Z22 Eq. (17) floors the ghost-state increment at zero, so a wall
-            // can never pull the fluid (review C28).  Sign convention follows
-            // Adami's p_g = p_i + rho (g - a_w).(r_g - r_i); only the floor is
-            // taken from Z22 (their Eq. 17 as printed has r_ia = r_i - r_a and
-            // therefore the opposite sign).
-            Real dinc = GRAV * daz + (aw0 * dax + aw1 * day + aw2 * daz);
-            if (sph_wall_n != 0 && dinc < Real(0.0)) dinc = Real(0.0);
-            PR   = pi_ + rhoi * dinc;
+            PR   = pi_ + rhoi * (GRAV * daz
+                                 + (aw0 * dax + aw1 * day + aw2 * daz));
             rhoL = rhoi;
             rhoR = Real(1000.0) + PR * (Real(1.0) / (C0 * C0));
             sph_limit_wall_ghost(PR, rhoR);
@@ -1439,10 +1424,17 @@ __global__ void k_fluid_nbr_build(SphPtrsT<Real> s)
 // USE_LIST = true : the same body over the recorded list.  The four kernels
 // that used to make the fp64 body run under a sparse lane mask are gone.
 // ---------------------------------------------------------------------------
+// XM picks the extensions, each compiled into its own instantiation so the
+// default kernel carries none of their registers or branches (review P31):
+//   bit 1  multi-phase pair physics (SPH_PHASE3)
+//   bit 2  Zhang et al. (2022) wall extras (SPH_WALL_N, SPH_PENALTY)
+// XM = 0 is the single-phase kernel, expression for expression.
 template <class Real, bool USE_LIST, bool SORTED = false, bool CAV = false, bool RAMP = false,
-          bool MP = false>
+          int XM = 0>
 __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
 {
+    constexpr bool MP = (XM & 1) != 0;
+    constexpr bool WX = (XM & 2) != 0;
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
     // S1: thread t -> the t-th particle in cell-sorted order.  About half of the
     // lanes are solid/wall and exit immediately, but the surviving lanes of a
@@ -1471,19 +1463,27 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
     const Real xp0 = s.x[p], xp1 = s.x[p + N], xp2 = s.x[p + 2 * N];
     const Real vi0 = s.vx[p], vi1 = s.vx[N + p], vi2 = s.vx[2 * N + p];
     const Real rhoi = s.rho[p], irhoi = s.irho[p], pi_ = s.p[p];
-    // MP: sound speed of this particle (three-phase impedance Riemann).  The
-    // load and the two extra live registers exist only in the MP instantiation.
-    Real ci = Real(0.0);
-    if constexpr (MP) ci = s.c[p];
-    // three-phase (MP): the wall ghost state mirrors the fluid's own phase, so
-    // its density uses rho0_i and c_i instead of the water constants.
-    Real rho0i = Real(1000.0), invC02i = invC02;
-    if constexpr (MP) { rho0i = s.rho0[p]; invC02i = Real(1.0) / (ci * ci); }
-    // L2: this particle is the light phase (TVF extra stress below)
-    const bool gas_i = (sph_phase3_dev != 0) && sph_is_gas(s, p);
+
+    // MP: sound speed of p (its phase EOS), and the floor of a wall ghost's
+    // pressure: the liquid's EOS floor p_vap (when cavitation is on), the gas
+    // well above a full vacuum.  A wall ghost is an image of p itself.
+    Real ci = Real(0.0), ic2i = Real(0.0), pgfl = Real(0.0);
+    if constexpr (MP)
+    {
+        ci   = s.c[p];
+        ic2i = Real(1.0) / (ci * ci);
+        pgfl = sph_is_gas(s, p) ? Real(-0.9 * sph_mp_patm)
+                                : ((sph_p_vap < 0.0) ? Real(sph_p_vap) : Real(-1.0e30));
+    }
+    // MP: sum_q V_q (A_q . gradW) of the light-phase extra stress A = rho v (x) dv
+    Real ta0 = Real(0.0), ta1 = Real(0.0), ta2 = Real(0.0);
+    // MP: a fluid neighbour had a truncated support last step (|SurFD| < 2.5),
+    // so the support of p reaches a void as well (see the post-loop)
+    bool nearv = false;
 
     // SPH_CAV mode 2: the loop also gathers E = sum V_q gradW (over walls too)
-    // and the smallest pressure around p; sph_cav_complete uses them
+    // and the smallest pressure around p; sph_cav_complete uses them.  MP uses
+    // E for the void completion and the transport velocity.
     Real ce0 = Real(0.0), ce1 = Real(0.0), ce2 = Real(0.0), cpmin = pi_, cfl = Real(0.0);
     bool cvap = false, cV = false;
     if constexpr (CAV)
@@ -1514,6 +1514,10 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
         const bool fluid = s.itype[q] > Real(0.0);
         const bool dbp_wall = dbp && !fluid && s.itype[q] >= Real(-10.0);
         const bool adami_wall = adami && !fluid && s.itype[q] >= Real(-10.0);
+        if constexpr (MP)
+        {
+            if (fluid && fabs(s.SurFD[q]) < Real(2.5)) nearv = true;   // 0: empty support (k_gas_density)
+        }
         if (fluid)
         {
             PR    = s.p[q];
@@ -1527,10 +1531,29 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
             // k_pass1_fluid).
             Real aw0, aw1, aw2;
             sph_wall_accel<Real, RAMP>(s, q, aw0, aw1, aw2);
-            PR    = pi_ + rhoi * (GRAV * d2
-                                  + (aw0 * d0 + aw1 * d1 + aw2 * d2));
-            rhoR  = rho0i + PR * invC02i;
-            sph_limit_wall_ghost(PR, rhoR);
+            if constexpr (WX)
+            {
+                // Z22 Eq. (17): the increment is floored at zero, so a wall never
+                // pulls the fluid (only the floor is theirs; the sign is Adami's)
+                Real dinc = GRAV * d2 + (aw0 * d0 + aw1 * d1 + aw2 * d2);
+                if (sph_wall_n != 0 && dinc < Real(0.0)) dinc = Real(0.0);
+                PR    = pi_ + rhoi * dinc;
+            }
+            else
+            {
+                PR    = pi_ + rhoi * (GRAV * d2
+                                      + (aw0 * d0 + aw1 * d1 + aw2 * d2));
+            }
+            if constexpr (MP)
+            {
+                if (PR < pgfl) PR = pgfl;
+                rhoR  = rhoi + (PR - pi_) * ic2i;
+            }
+            else
+            {
+                rhoR  = Real(1000.0) + PR * invC02;
+                sph_limit_wall_ghost(PR, rhoR);
+            }
             vg0   = Real(2.0) * s.vx[q]         - vi0;
             vg1   = Real(2.0) * s.vx[N + q]     - vi1;
             vg2   = Real(2.0) * s.vx[2 * N + q] - vi2;
@@ -1545,11 +1568,26 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
         }
         else
         {
-            Real dinc = GRAV * d2;
-            if (sph_wall_n != 0 && dinc < Real(0.0)) dinc = Real(0.0);
-            PR    = pi_ + rhoi * dinc;                      // pi - rho g (z_q - z_p)
-            rhoR  = rho0i + PR * invC02i;
-            sph_limit_wall_ghost(PR, rhoR);
+            if constexpr (WX)
+            {
+                Real dinc = GRAV * d2;
+                if (sph_wall_n != 0 && dinc < Real(0.0)) dinc = Real(0.0);
+                PR    = pi_ + rhoi * dinc;
+            }
+            else
+            {
+                PR    = pi_ + rhoi * GRAV * d2;             // pi - rho g (z_q - z_p)
+            }
+            if constexpr (MP)
+            {
+                if (PR < pgfl) PR = pgfl;
+                rhoR  = rhoi + (PR - pi_) * ic2i;
+            }
+            else
+            {
+                rhoR  = Real(1000.0) + PR * invC02;
+                sph_limit_wall_ghost(PR, rhoR);
+            }
         }
 
         const Real dv0 = vi0 - vg0;
@@ -1559,13 +1597,13 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
         if (fluid || dbp_wall || adami_wall)
         {
             dUraw = dv0 * d0 + dv1 * d1 + dv2 * d2;         // (vi-vg).d, /dr later
-            // L3: the fluid-solid Riemann is solved along the WALL NORMAL, so the
-            // projection uses n_a instead of the centre line (Z22 Eq. 16).  dU is
-            // -(dUraw/dr) below, hence the dr factor to keep dU in velocity units.
-            if (sph_wall_n != 0 && !fluid)
+            if constexpr (WX)
             {
-                const Real vn0 = s.vecn[q], vn1 = s.vecn[N + q], vn2 = s.vecn[2 * N + q];
-                dUraw = dr * (dv0 * vn0 + dv1 * vn1 + dv2 * vn2);
+                // Z22 Eq. (16): the fluid-solid Riemann problem is posed along the
+                // wall normal; the dr keeps dU = -(dUraw/dr) a velocity
+                if (sph_wall_n != 0 && !fluid)
+                    dUraw = dr * (dv0 * s.vecn[q] + dv1 * s.vecn[N + q]
+                                  + dv2 * s.vecn[2 * N + q]);
             }
         }
         else
@@ -1575,46 +1613,69 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
             dUraw = Real(-2.0) * (dv0 * s.vecn[q] + dv1 * s.vecn[N + q]
                                   + dv2 * s.vecn[2 * N + q]);
 
-        // one division gives 1/rhoSum (three-phase: 1/Zs), 1/dr and 1/(dr^2+eps2).
-        // Zs == rhoSum bit for bit when MP is false, so the single-phase path is
-        // unchanged; with MP the divisor is the acoustic impedance sum
-        // Zi+Zq = rho_i c_i + rho_q c_q and inv_rs is 1/(Zi+Zq).
-        const Real rhoSum = rhoi + rhoR;
-        Real cq = ci, Zi = Real(0.0), Zq = Real(0.0);
-        if constexpr (MP)
+        Real pinv, inv_v, ULmUM, PM, kap = Real(1.0);
+        if constexpr (!MP)
         {
-            cq = fluid ? s.c[q] : ci;      // a wall ghost is an image of the fluid
-            Zi = rhoi * ci;
-            Zq = rhoR * cq;
-        }
-        const Real Zs     = MP ? (Zi + Zq) : rhoSum;
-        const Real den_v  = r2e + eps2;
-        const Real R      = Real(1.0) / ((dr * den_v) * Zs);
-        const Real inv_rs = R * (dr * den_v);               // 1/Zs   (1/rhoSum)
-        const Real t1     = R * Zs;                         // 1/(dr*den_v)
-        const Real pinv   = t1 * den_v;                     // 1/dr
-        const Real inv_v  = t1 * dr;                        // 1/(dr^2+eps2)
+            // one division gives 1/rhoSum, 1/dr and 1/(dr^2+eps2)
+            const Real rhoSum = rhoi + rhoR;
+            const Real den_v  = r2e + eps2;
+            const Real R      = Real(1.0) / ((dr * den_v) * rhoSum);
+            const Real inv_rs = R * (dr * den_v);               // 1/rhoSum
+            const Real t1     = R * rhoSum;                     // 1/(dr*den_v)
+            pinv              = t1 * den_v;                     // 1/dr
+            inv_v             = t1 * dr;                        // 1/(dr^2+eps2)
 
-        const Real dU    = (fluid || dbp_wall || adami_wall)
-                             ? -(dUraw * pinv) : dUraw;     // UL - UR
-        // U* - U_R: the pressure part is (P_L-P_R)/Zs
-        const Real ULmUM = MP ? (Real(0.5) * dU - (pi_ - PR) * inv_rs)
-                              : (Real(0.5) * dU - (pi_ - PR) * inv_rs * invC0);
-        const Real beta  = MP ? sph_min(Real(3.0) * sph_max(dU, Real(0.0))
-                                        / (Real(0.5) * (ci + cq)), Real(1.0))
-                              : sph_min(b3 * sph_max(dU, Real(0.0)), Real(1.0));
-        // SPH_CAV: a wall ghost enters the momentum no lower than cfl (see
-        // sph_cav_complete); the continuity term above keeps the raw PR
-        Real PRm = PR;
-        if constexpr (CAV)
-        {
-            if (fluid) cpmin = sph_min(cpmin, PR);
-            else { PRm = sph_max(PR, cfl); cpmin = sph_min(cpmin, PRm); }
+            const Real dU    = (fluid || dbp_wall || adami_wall)
+                                 ? -(dUraw * pinv) : dUraw;     // UL - UR
+            ULmUM            = Real(0.5) * dU - (pi_ - PR) * inv_rs * invC0;
+            const Real beta  = sph_min(b3 * sph_max(dU, Real(0.0)), Real(1.0));
+            // SPH_CAV: a wall ghost enters the momentum no lower than cfl (see
+            // sph_cav_complete); the continuity term above keeps the raw PR
+            Real PRm = PR;
+            if constexpr (CAV)
+            {
+                if (fluid) cpmin = sph_min(cpmin, PR);
+                else { PRm = sph_max(PR, cfl); cpmin = sph_min(cpmin, PRm); }
+            }
+            PM               = Real(0.5) * (pi_ + PRm) + qC0 * rhoSum * dU * beta;
         }
-        // P*: impedance-weighted mean pressure plus the parallel impedance as the
-        // dissipation coefficient.  MP=false is the shipped expression bit for bit.
-        const Real PM    = MP ? ((Zq * pi_ + Zi * PRm) / Zs + (Zi * Zq / Zs) * dU * beta)
-                              : (Real(0.5) * (pi_ + PRm) + qC0 * rhoSum * dU * beta);
+        else
+        {
+            // Acoustic Riemann solver with the impedances Z = rho c of both
+            // states (Rezavand et al. 2020 Eq. 8, Zhang et al. 2017 limiter):
+            //   U* = (Z_L U_L + Z_R U_R + P_L - P_R) / (Z_L + Z_R)
+            //   P* = (Z_L P_R + Z_R P_L + Z_L Z_R beta (U_L - U_R)) / (Z_L + Z_R)
+            //   beta = min(3 max(U_L - U_R, 0) / cbar, 1),  cbar = (c_L + c_R)/2
+            // so U_L - U* = (Z_R dU - (P_L - P_R)) / (Z_L + Z_R).  Equal states
+            // give back the single-phase expressions above.  One division gives
+            // 1/(Z_L+Z_R), 1/(c_L+c_R), 1/(rho_L+rho_R), 1/dr and 1/(dr^2+eps2).
+            const Real cq     = fluid ? s.c[q] : ci;          // a ghost is an image of p
+            const Real Zi     = rhoi * ci;
+            const Real Zq     = rhoR * cq;
+            const Real Zs     = Zi + Zq;
+            const Real cs     = ci + cq;
+            const Real rhoSum = rhoi + rhoR;
+            const Real den_v  = r2e + eps2;
+            const Real a      = dr * den_v;
+            const Real R      = Real(1.0) / (((a * Zs) * cs) * rhoSum);
+            const Real Ra     = R * a;
+            const Real inv_Zs = (Ra * cs) * rhoSum;
+            const Real inv_cs = (Ra * Zs) * rhoSum;
+            const Real inv_rs = (Ra * Zs) * cs;
+            const Real t1     = ((R * Zs) * cs) * rhoSum;       // 1/(dr*den_v)
+            pinv              = t1 * den_v;                     // 1/dr
+            inv_v             = t1 * dr;                        // 1/(dr^2+eps2)
+
+            const Real dU    = (fluid || dbp_wall || adami_wall)
+                                 ? -(dUraw * pinv) : dUraw;     // UL - UR
+            ULmUM            = (Zq * dU - (pi_ - PR)) * inv_Zs;
+            const Real beta  = sph_min(Real(6.0) * sph_max(dU, Real(0.0)) * inv_cs, Real(1.0));
+            PM               = (Zq * pi_ + Zi * PR) * inv_Zs + (Zi * Zq * inv_Zs) * beta * dU;
+            // harmonic mean of the dynamic viscosities, mu_ij = 2 mu_i mu_q/(mu_i+mu_q)
+            // with mu = rho nu: the kinematic coefficient of p becomes
+            // nu 2 rho_q/(rho_i+rho_q), the pair force stays equal and opposite
+            if (fluid) kap = Real(2.0) * rhoR * inv_rs;
+        }
 
         // Diagnostic: weighted fluid-wall contact pressure (Adami/legacy only).
         if (!dbp && s.itype[q] <= Real(0.0) && s.itype[q] >= Real(-10.0))
@@ -1636,62 +1697,58 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
         adrho += Real(-2.0) * rhoi * volq * ULmUM * wc;
         const Real cg = Real(-2.0) * volq * irhoi * PM * gk;
         ad0 += cg * d0; ad1 += cg * d1; ad2 += cg * d2;
-        if constexpr (CAV)
+        if constexpr (CAV || MP)
         {
             const Real vg = volq * gk;
             ce0 += vg * d0; ce1 += vg * d1; ce2 += vg * d2;
         }
 
-        const Real f = Real(2.0) * volq * eta * S * inv_v;
+        Real f = Real(2.0) * volq * eta * S * inv_v;
+        if constexpr (MP) f *= kap;
         av0 += f * dv0; av1 += f * dv1; av2 += f * dv2;
 
         // physical laminar viscosity (Shao & Lo form), see k_pass1_fluid
-        const Real fnu = (sph_nu > 0.0) ? Real(2.0) * volq * Real(sph_nu) * S * inv_v
-                                        : Real(0.0);
+        Real fnu = (sph_nu > 0.0) ? Real(2.0) * volq * Real(sph_nu) * S * inv_v
+                                  : Real(0.0);
+        if constexpr (MP) fnu *= kap;
         av0 += fnu * dv0; av1 += fnu * dv1; av2 += fnu * dv2;
 
-        // L2: transport-velocity extra stress, Rezavand 2020 Eq. (12):
-        //   + 2 sum_j m_j Abar_ij/(rho_i rho_j) . gradW,   Abar = (A_i + A_j)/2
-        // The 2 cancels the 1/2; A_j is zero for the heavy phase, so only gas-gas
-        // pairs contribute.
-        if (sph_tvf_on != 0 && gas_i && s.itype[q] > Real(2.5))
+        if constexpr (MP)
         {
-            const Real fA = volq * irhoi;
-            const Real* Ai = s.Atr + (size_t)p;
-            const Real* Aq = s.Atr + (size_t)q;
-            const Real gg = gk * fA;
-            for (int k = 0; k < 3; ++k)
+            // light-phase extra stress of the neighbour, A_q . gradW with
+            // A_q = rho_q v_q (x) dv_q (Rezavand 2020 Eq. 12); dv_q is q's
+            // transport-velocity correction of the previous step (zero for the
+            // liquid), so no thread reads what another one writes.
+            if (sph_mp_tvf != 0 && fluid && sph_is_gas(s, q))
             {
-                const Real a0 = Ai[(k * 3 + 0) * N + p] + Aq[(k * 3 + 0) * N + q];
-                const Real a1 = Ai[(k * 3 + 1) * N + p] + Aq[(k * 3 + 1) * N + q];
-                const Real a2 = Ai[(k * 3 + 2) * N + p] + Aq[(k * 3 + 2) * N + q];
-                const Real trm = (a0 * d0 + a1 * d1 + a2 * d2) * gg;
-                if (k == 0) ad0 += trm;
-                else if (k == 1) ad1 += trm;
-                else ad2 += trm;
+                const Real dq = s.vt[q] * d0 + s.vt[N + q] * d1 + s.vt[2 * N + q] * d2;
+                const Real sA = volq * rhoR * dq * gk;
+                ta0 += sA * vg0; ta1 += sA * vg1; ta2 += sA * vg2;
             }
         }
 
-        // Zhang et al. (2022) Eq. (20)-(22): penalty force repelling a fluid
-        // particle from a solid boundary.  Their Sec. 3.4 reports that the
-        // penetration is seen on the LIGHT phase in high-density-ratio
-        // multi-phase flows -- which is exactly the air leaking through the
-        // pump casing (docs/THREEPHASE_PUMP.md).  Gamma = |p_i (r_ia.n_a)| *
-        // (1-beta)^2 * 0.01 hs/hf, beta = 2 (r_ia.n_a)/hs; no reaction on the
-        // solid ("no opposite force imposed on solid particles").
-        if (sph_penalty_on != 0 && !fluid)
+        if constexpr (WX)
         {
-            const Real vn0 = s.vecn[q], vn1 = s.vecn[N + q], vn2 = s.vecn[2 * N + q];
-            const Real dn  = d0 * vn0 + d1 * vn1 + d2 * vn2;
-            const Real bet = Real(2.0) * dn * Real(sph_penalty_invhs);
-            if (bet <= Real(1.0))
+            // Zhang et al. (2022) Eq. (20)-(22): penalty force repelling a fluid
+            // particle from a solid boundary.  Their Sec. 3.4 reports that the
+            // penetration is seen on the LIGHT phase in high-density-ratio
+            // flows.  Gamma = |p_i (r_ia.n_a)| (1-beta)^2 0.01 hs/hf with
+            // beta = 2 (r_ia.n_a)/hs; no reaction on the solid ("no opposite
+            // force imposed on solid particles").
+            if (sph_penalty_on != 0 && !fluid)
             {
-                const Real tt = Real(1.0) - bet;
-                const Real G  = fabs(pi_ * dn) * tt * tt * Real(sph_penalty_c);
-                const Real cp = Real(-2.0) * volq * irhoi * G * wc;
-                ad0 += cp * vn0;
-                ad1 += cp * vn1;
-                ad2 += cp * vn2;
+                const Real vn0 = s.vecn[q], vn1 = s.vecn[N + q], vn2 = s.vecn[2 * N + q];
+                const Real dn  = d0 * vn0 + d1 * vn1 + d2 * vn2;
+                const Real bet = Real(2.0) * dn * Real(sph_penalty_invhs);
+                if (bet <= Real(1.0))
+                {
+                    const Real tb = Real(1.0) - bet;
+                    const Real G  = fabs(pi_ * dn) * tb * tb * Real(sph_penalty_c);
+                    const Real cp = Real(-2.0) * volq * irhoi * G * wc;
+                    ad0 += cp * vn0;
+                    ad1 += cp * vn1;
+                    ad2 += cp * vn2;
+                }
             }
         }
 
@@ -1745,6 +1802,108 @@ __global__ void __launch_bounds__(256, 4) k_pass1_fluid_body(SphPtrsT<Real> s)
 
     if constexpr (CAV)
         sph_cav_complete(cV, cvap, pi_, irhoi, cpmin, ce0, ce1, ce2, ad0, ad1, ad2);
+
+    if constexpr (MP)
+    {
+        const bool gas_i = sph_is_gas(s, p);
+        // Void completion.  Where the support is truncated the missing
+        // neighbours are a void at pressure pv, and completing the sum adds
+        // (p_i + pv) E / rho_i, E = sum_q V_q gradW: the pair force of a void at
+        // pv with P* = (p_i + pv)/2.  A gas particle borders the atmosphere
+        // (pv = 0 gauge).  A liquid particle that is cavitating (it carries
+        // vapour, or its pressure is within dp of p_vap, or the deck has no open
+        // liquid surface: SPH_MP_OPEN=0) borders vapour (pv = p_vap); any other
+        // liquid keeps the single-phase free surface (no completion).
+        //
+        // Truncated means: |sum V gradW.r| < 2.5 (-3 when full) for p, or for a
+        // fluid neighbour last step.  The own test alone misses the second row
+        // under a surface (-2.83 on a lattice, |E| = 14 /m, and above -2.95 at
+        // 10 % disorder), which the absolute pressure below would then push
+        // into the void at 2 p_atm |E| / rho (2e6 m/s^2 for air); the neighbour
+        // test flags rows 0-2 up to 20 % disorder (surf_check2.py).
+        //
+        // Tension.  The pair forces above use gauge pressures, and a fluid below
+        // the gauge zero (the upper air of a closed tank, air drawn into the pump
+        // eye, a liquid in tension down to p_vap) is in tension: every pair
+        // attracts, and a gas particle next to a slightly irregular liquid
+        // surface is pulled into the liquid (measured: 8 mm in 2 ms at -500 Pa).
+        // A background pressure p_b removes it; on particle i it adds
+        // -2 p_b E / rho_i and nothing else, so it is applied as that term (the
+        // pair loop, the wall diagnostic and the rotor torque keep gauge values).
+        //   It cannot be one large constant: a fluid row sliding past a fixed
+        // wall lattice sees E oscillate with its offset (|E| up to 0.039 /m in
+        // the first row, 0.055 /m in the second), so a constant p_b is a
+        // washboard that the rows by a wall need a pressure gradient of
+        // 2 p_b |E| (8-11 kPa/m at p_atm) to slide over.  Measured at p_b = p_atm:
+        // a 0.3 m barometer column hung in its tube, and the dam break's air
+        // locked to the walls, built +-700 Pa and slowed the collapse by 26 %
+        // (2 kPa: as single-phase; 10 kPa: -2.5 %; 25 kPa: -8 %).
+        //   So each particle's own pressure is lifted only as far as needed:
+        //     p_b,i = max(0, p_f - p_i),   effective pressure max(p_i, p_f)
+        // (SPH_MP_PB=tic,p_f; the tensile instability control of delta+-SPH, Sun
+        // et al. 2018, with a floor).  Where |p| << p_f it is a constant p_f;
+        // a liquid in deep tension (p_vap = -99 kPa) gets p_f - p_i, and only
+        // there, which in the pump is the fast flow at the eye and the blades.
+        // Two neighbours' p_b differ by their pressure difference, so the
+        // momentum error is that of the difference form of the gradient.  The
+        // floor p_f = 5 kPa keeps the gas ordered (p_f = 0: the resting air of
+        // the rest case stirred itself to 2 m/s) at a wall lock of 0.4-0.55 kPa/m.
+        // SPH_MP_PB=<Pa> gives a constant background instead.  Rejected, with
+        // numbers in the review: p_b on the gas only, or on the liquid only next
+        // to the gas (1100-2500 gas particles in the water in 0.2 s), and the
+        // wall-normal part of a wall's gradient only (|E| = 30 /m at a corner).
+        //   Where the support is truncated the completion replaces it: written
+        // for p + p_b, its + (p_i + pv + 2 p_b) E / rho_i cancels the background
+        // and leaves (p_i + pv) E / rho_i, the gauge form.
+        const bool trunc = nearv || fabs(asurf) < Real(2.5);
+        if (trunc)
+        {
+            Real k = Real(0.0);
+            if (gas_i)
+                k = pi_ * irhoi;
+            else if (sph_p_vap < 0.0
+                     && (sph_mp_open == 0 || s.alpha[p] > Real(0.0)
+                         || pi_ < Real(sph_p_vap + sph_mp_dp)))
+                k = (pi_ + Real(sph_p_vap)) * irhoi;
+            ad0 += k * ce0; ad1 += k * ce1; ad2 += k * ce2;
+        }
+        else
+        {
+            const Real pb = (sph_mp_pbt != 0) ? sph_max(Real(sph_mp_pfl) - pi_, Real(0.0))
+                                              : Real(sph_mp_pbm);
+            const Real k = Real(-2.0) * pb * irhoi;
+            ad0 += k * ce0; ad1 += k * ce1; ad2 += k * ce2;
+        }
+        // Transport velocity of the light phase (Rezavand 2020 Eq. 11-12, the
+        // Adami 2013 form): the particle is advected with v + dv,
+        //     dv = -dt (2 p_b / rho) E,
+        // and its momentum carries the extra stress
+        //     + (1/rho_i) sum_q V_q (A_i + A_q) . gradW,   A = rho v (x) dv.
+        // dv of this step goes to vtn (k_update_pos moves the particle with it);
+        // A uses the previous step's dv (vt) for p and every neighbour alike.
+        // rho is not taken below rho0 in dv, so an expanded gas does not shift
+        // faster than the lattice relaxes (12 % of a displacement per step at
+        // p_b = 4 rho0 c^2, see the review).  No shift where the support is
+        // truncated: there E measures the void, not the disorder.
+        if (sph_mp_tvf != 0)
+        {
+            ad0 += irhoi * ta0; ad1 += irhoi * ta1; ad2 += irhoi * ta2;
+            if (gas_i)
+            {
+                const Real u0 = s.vt[p], u1 = s.vt[N + p], u2 = s.vt[2 * N + p];
+                const Real de = u0 * ce0 + u1 * ce1 + u2 * ce2;
+                ad0 += vi0 * de; ad1 += vi1 * de; ad2 += vi2 * de;
+                Real n0 = Real(0.0), n1 = Real(0.0), n2 = Real(0.0);
+                if (!trunc)
+                {
+                    const Real kb = Real(-2.0 * SPH_DT) * Real(sph_mp_pb)
+                                  / sph_max(rhoi, s.rho0[p]);
+                    n0 = kb * ce0; n1 = kb * ce1; n2 = kb * ce2;
+                }
+                s.vtn[p] = n0; s.vtn[N + p] = n1; s.vtn[2 * N + p] = n2;
+            }
+        }
+    }
 
     s.drhodt[p]   = adrho;
     s.dvxdt[p]    = ad0;
@@ -2422,7 +2581,93 @@ __global__ void k_copy_xf(SphPtrsT<Real> s)
 // ---------------------------------------------------------------------------
 // step 3 : time integration
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Multi-phase density step of fluid particle i (k_update_fluid<MP>).
+// Gas: nothing; its density is the summation of k_gas_density.
+// Liquid: the continuity equation (fp32 with the carried rounding, as in the
+// single-phase path), floored at the density where the vapour fraction would
+// pass alpha_max.  Then, with cavitation on (SPH_P_VAP < 0), the vapour
+// fraction:
+//   1. the vapour volume rides with the flow (all of the compression or
+//      expansion goes into the liquid), alpha V = const:  alpha *= rho_new/rho_old
+//   2. phase change toward the equilibrium fraction alpha_eq(rho_new), never past
+//      it: exponential relaxation over tau (default), or the Schnerr-Sauer rate
+//        Dalpha/Dt = C (rho_l/rho) alpha (1-alpha) (3/R_B) sqrt(2/3 |p_vap - p|/rho_l)
+//      with R_B^3 = 3 alpha/(4 pi n0 (1-alpha)) and alpha >= alpha_nuc when
+//      vaporising (the nuclei).  The bound keeps the explicit step stable at any
+//      rate; at the realistic n0 = 1e13 the rate reaches alpha_eq in one step.
+// k_prepare turns (rho, alpha) into p for the next step.
+// ---------------------------------------------------------------------------
 template <class Real>
+__device__ __forceinline__ void sph_mp_update_density(SphPtrsT<Real>& s, int i)
+{
+    if (sph_is_gas(s, i)) return;
+    const Real dt = Real(SPH_DT);
+    const Real r0 = s.rho0[i];
+    // An open surface (truncated support, this step's SurF, and no vapour yet)
+    // borders the implicit atmosphere: it follows the single-phase free surface
+    // (density floor sph_rho_min, no vapour), as its pressure does in
+    // sph_mp_state.  Cavities grow inside the liquid, where the support is full.
+    // SPH_MP_OPEN=0: no open surface, any liquid may cavitate.
+    const Real sf = s.SurF[i];
+    const bool open = (sph_mp_open != 0) && (s.alpha[i] == Real(0.0))
+                      && fabs(sf) < Real(2.5);                 // 0: no neighbour at all
+    const bool cav = (sph_p_vap < 0.0) && !open;
+    const Real rsat = sph_mp_rho_sat<Real>(r0);
+    const Real rv = Real(sph_mp_rhov);
+    const Real rfl = cav ? rsat - Real(sph_mp_amax) * (rsat - rv) : Real(sph_rho_min);
+    const Real rold = s.rho[i];
+    Real r;
+    if (sizeof(Real) < sizeof(double))
+    {
+        const Real y = dt * s.drhodt[i] - s.rhoc[i];
+        r = rold + y;
+        s.rhoc[i] = (r - rold) - y;
+        if (r < rfl) { r = rfl; s.rhoc[i] = Real(0.0); }
+    }
+    else
+    {
+        r = rold + dt * s.drhodt[i];
+        if (r < rfl) r = rfl;
+    }
+    s.rho[i] = r;
+    if (!cav) return;
+
+    Real a = s.alpha[i];
+    if (a > Real(0.0)) a = a * (r / rold);
+    const Real aeq = sph_mp_alpha_eq(r, rsat);
+    if (sph_mp_rp == 0)
+    {
+        a = aeq + (a - aeq) * Real(sph_mp_relax);
+    }
+    else
+    {
+        const Real rl  = (r - a * rv) / (Real(1.0) - a);
+        const Real cl  = Real(sph_mp_cl);
+        const Real dpv = Real(sph_p_vap) - cl * cl * (rl - r0);     // p_vap - p (raw)
+        if (dpv > Real(0.0) && a < aeq)
+        {
+            const Real an = sph_max(a, Real(sph_mp_anuc));
+            const Real rb = cbrt(Real(sph_mp_rbk) * an / (Real(1.0) - an));
+            const Real rate = Real(sph_mp_cv) * Real(3.0) * an * (Real(1.0) - an) / rb
+                            * (rl / r) * sqrt(Real(2.0 / 3.0) * dpv / rl);
+            a = sph_min(a + rate * dt, aeq);
+        }
+        else if (dpv < Real(0.0) && a > aeq)
+        {
+            const Real rb = cbrt(Real(sph_mp_rbk) * a / (Real(1.0) - a));
+            const Real rate = Real(sph_mp_cc) * Real(3.0) * a * (Real(1.0) - a) / rb
+                            * (rl / r) * sqrt(Real(-2.0 / 3.0) * dpv / rl);
+            a = sph_max(a - rate * dt, aeq);
+        }
+    }
+    if (a < Real(0.0)) a = Real(0.0);
+    const Real amax = Real(sph_mp_amax);
+    if (a > amax) a = amax;
+    s.alpha[i] = a;
+}
+
+template <class Real, bool MP = false>
 __global__ void k_update_fluid(SphPtrsT<Real> s, int reflect_guard)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2430,126 +2675,60 @@ __global__ void k_update_fluid(SphPtrsT<Real> s, int reflect_guard)
 
     const Real dt = Real(SPH_DT);
     const Real GRAV = Real(9.8);
-    // Density floor: sph_rho_min (960 unless SPH_RHO_MIN / SPH_P_VAP), and for a
-    // class-V particle under SPH_CAV the floor SPH_CAV_RHOMIN (default
-    // min(960, 1000 + p_cav/c0^2)).
-    const Real rfl = (sph_cav_on != 0 && sph_cav_vapour((double)s.x[i], (double)s.x[N + i],
-                                                        (double)s.x[2 * N + i]))
-                         ? Real(sph_cav_rhomin) : sph_rho_floor(s, i);
-
-    Real r;
-    if (sph_phase3_dev != 0 && sph_tvf_on != 0 && sph_is_gas(s, i))
+    if constexpr (MP)
     {
-        // L1: the gas density is the particle summation (k_gas_density), not the
-        // continuity equation -- Rezavand 2020 Eq. (4) / Z22 Eq. (10).  The
-        // summation and the transport velocity are a pair: without the TVF the
-        // truncated support at a wall pulls the light phase in, so both are
-        // enabled by SPH_TVF.
-        r = s.rho[i];
-        s.rhoc[i] = Real(0.0);
-    }
-    else if (sizeof(Real) < sizeof(double))
-    {
-        // fp32: dt*drhodt is routinely below half an ulp of rho (3e-5 at rho ~ 1000),
-        // a plain sum drops it; carry the rounding error to the next step instead
-        const Real y = dt * s.drhodt[i] - s.rhoc[i];
-        r = s.rho[i] + y;
-        s.rhoc[i] = (r - s.rho[i]) - y;
-        if (r < rfl) { r = rfl; s.rhoc[i] = Real(0.0); }
+        sph_mp_update_density(s, i);
     }
     else
     {
-        r = s.rho[i] + dt * s.drhodt[i];
-        if (r < rfl) r = rfl;
-    }
+        // Density floor: sph_rho_min (960 unless SPH_RHO_MIN / SPH_P_VAP), and for a
+        // class-V particle under SPH_CAV the floor SPH_CAV_RHOMIN (default
+        // min(960, 1000 + p_cav/c0^2)).
+        const Real rfl = (sph_cav_on != 0 && sph_cav_vapour((double)s.x[i], (double)s.x[N + i],
+                                                            (double)s.x[2 * N + i]))
+                             ? Real(sph_cav_rhomin) : Real(sph_rho_min);
 
-    // Dynamic alpha transport (homogeneous-mixture first moment):
-    //   D alpha / Dt = (1-alpha) div v + (alpha_eq - alpha)/tau
-    // alpha_eq = 1 when the local (unclamped) EOS pressure is below p_vap,
-    // 0 otherwise.  The mixture density is rho = (1-alpha) rho_l + alpha rho_cav,
-    // so a growing cavity really grows in volume instead of only lowering p.
-    if (sph_cav_alpha != 0 && sph_p_vap < 0.0)
-    {
-        const Real C0 = Real(SPH_C0);
-        const Real rho_l = (r > Real(1.0)) ? r : Real(1.0);
-        const Real p_l = C0 * C0 * (rho_l - Real(1000.0));
-        const Real aeq = (p_l < Real(sph_p_vap)) ? Real(1.0) : Real(0.0);
-        Real a = s.alpha[i];
-        const Real divv = -s.drhodt[i] / rho_l;
-        a += dt * ((Real(1.0) - a) * divv
-                   + (aeq - a) * Real(Real(1.0) / Real(sph_cav_tau)));
-        if (a < Real(0.0)) a = Real(0.0);
-        if (a > Real(1.0)) a = Real(1.0);
-        s.alpha[i] = a;
-        if (a > Real(0.0))
+        Real r;
+        if (sizeof(Real) < sizeof(double))
         {
-            r = (Real(1.0) - a) * rho_l + a * Real(sph_rho_cav);
-            if (r < Real(sph_rho_min)) r = Real(sph_rho_min);
-        }
-    }
-    s.rho[i] = r;
-
-    // Three-phase phase change (liquid <-> vapour).  alpha relaxes toward the
-    // equilibrium vapour volume fraction of the new density on the cavitation
-    // time scale SPH_CAV_TAU3: expansion below the saturation density vaporises,
-    // compression above it condenses back.  The particle mass is fixed, so the
-    // latent mass is only redistributed between the two phases and the total is
-    // conserved by construction.
-    if (sph_phase3_dev != 0 && sph_p_vap < 0.0 && i < s.d.ntotal && !sph_is_gas(s, i))
-    {
-        const Real amax = Real(sph_alpha_max);
-        Real a = s.alpha[i];
-        if (sph_cav_rp != 0)
-        {
-            // ---- L6: Schnerr-Sauer source, nucleation seed, volume source ----
-            const Real cl = Real(sph_c_liq);
-            const Real pv = Real(sph_p_vap);
-            const Real rv = Real(sph_rho_vap);
-            const Real amin = Real(sph_alpha_min);
-            const Real pu = cl * cl * (r - s.rho0[i]);       // unclamped EOS
-            if (pu < pv && a < amin) a = amin;                // nucleation
-            const Real om = Real(1.0) - a;
-            const Real n0 = Real(sph_cav_n0);
-            Real rb = Real(sph_rb_min);
-            if (a > Real(0.0) && om > Real(0.0) && n0 > Real(0.0))
-                rb = cbrt(Real(3.0) * a / (Real(4.0) * Real(SPH_PI_) * n0 * om));
-            if (rb < Real(sph_rb_min)) rb = Real(sph_rb_min);
-            const Real rho_l = s.rho0[i] + pv / (cl * cl);
-            const Real dp = pv - pu;
-            const Real drive = sqrt(Real(2.0 / 3.0) * fabs(dp) / rho_l);
-            // The alpha_min floor is a NUCLEATION seed: it must act on
-            // vaporisation only.  Applying it to condensation lets a compressed
-            // liquid "condense" forever (the volume shrinks, the density and the
-            // pressure grow, and the run diverges -- measured on the barometer
-            // tube: p -> 1.8e11 Pa in 0.05 s).
-            const bool vap = (dp >= Real(0.0));
-            const Real act = vap ? sph_max(a * om, amin * om) : a * om;
-            const Real mdot = (vap ? Real(1.0) : Real(-1.0)) * Real(sph_cav_cd)
-                              * (Real(3.0) * rv * rho_l / (r * rb)) * drive * act;
-            Real da = dt * mdot / rv;
-            if (da > Real(0.01)) da = Real(0.01);
-            if (da < Real(-0.01)) da = Real(-0.01);
-            a += da;
-            if (a < Real(0.0)) a = Real(0.0);
-            if (a > amax) a = amax;
-            if (da > Real(0.0))
-            {
-                // the vapour volume created is new volume: the parcel expands
-                const Real f = Real(1.0) / (Real(1.0) + da);
-                r *= f;
-                if (r < sph_rho_floor(s, i)) r = sph_rho_floor(s, i);
-            }
+            // fp32: dt*drhodt is routinely below half an ulp of rho (3e-5 at rho ~ 1000),
+            // a plain sum drops it; carry the rounding error to the next step instead
+            const Real y = dt * s.drhodt[i] - s.rhoc[i];
+            r = s.rho[i] + y;
+            s.rhoc[i] = (r - s.rho[i]) - y;
+            if (r < rfl) { r = rfl; s.rhoc[i] = Real(0.0); }
         }
         else
         {
-            // equilibrium (barotropic) plateau: relax to alpha_eq(rho)
-            const Real aeq = sph_alpha_eq(s, i);
-            a += dt * (aeq - a) * Real(1.0 / sph_cav_tau3);
-            if (a < Real(0.0)) a = Real(0.0);
-            if (a > amax) a = amax;
+            r = s.rho[i] + dt * s.drhodt[i];
+            if (r < rfl) r = rfl;
         }
-        s.alpha[i] = a;
-        s.rho[i] = r;          // the volume source changed r above
+
+        // Dynamic alpha transport (homogeneous-mixture first moment):
+        //   D alpha / Dt = (1-alpha) div v + (alpha_eq - alpha)/tau
+        // alpha_eq = 1 when the local (unclamped) EOS pressure is below p_vap,
+        // 0 otherwise.  The mixture density is rho = (1-alpha) rho_l + alpha rho_cav,
+        // so a growing cavity really grows in volume instead of only lowering p.
+        if (sph_cav_alpha != 0 && sph_p_vap < 0.0)
+        {
+            const Real C0 = Real(SPH_C0);
+            const Real rho_l = (r > Real(1.0)) ? r : Real(1.0);
+            const Real p_l = C0 * C0 * (rho_l - Real(1000.0));
+            const Real aeq = (p_l < Real(sph_p_vap)) ? Real(1.0) : Real(0.0);
+            Real a = s.alpha[i];
+            const Real divv = -s.drhodt[i] / rho_l;
+            a += dt * ((Real(1.0) - a) * divv
+                       + (aeq - a) * Real(Real(1.0) / Real(sph_cav_tau)));
+            if (a < Real(0.0)) a = Real(0.0);
+            if (a > Real(1.0)) a = Real(1.0);
+            s.alpha[i] = a;
+            if (a > Real(0.0))
+            {
+                r = (Real(1.0) - a) * rho_l + a * Real(sph_rho_cav);
+                if (r < Real(sph_rho_min)) r = Real(sph_rho_min);
+            }
+        }
+        s.rho[i] = r;
     }
 
     Real v0 = s.vx[i]         + dt * (s.dvxdt[i]         + s.viscos[i])         + dt * s.SForce[i];
@@ -2641,12 +2820,22 @@ __global__ void k_update_solid(SphPtrsT<Real> s, int base)
     s.vx[i] = v0; s.vx[N + i] = v1; s.vx[2 * N + i] = v2;
 }
 
-template <class Real>
+template <class Real, bool MP = false>
 __global__ void k_update_pos(SphPtrsT<Real> s)
 {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= s.d.num) return;
     const Real dt = Real(SPH_DT);
+    // MP: a gas particle is advected with its transport velocity v + dv (dv from
+    // this step's pass 1, see k_pass1_fluid_body); its momentum velocity stays v
+    Real tv0 = Real(0.0), tv1 = Real(0.0), tv2 = Real(0.0);
+    if constexpr (MP)
+    {
+        if (sph_mp_tvf != 0 && i < s.d.ntotal && sph_is_gas(s, i))
+        {
+            tv0 = s.vtn[i]; tv1 = s.vtn[N + i]; tv2 = s.vtn[2 * N + i];
+        }
+    }
     if (sizeof(Real) < sizeof(double))
     {
         // fp32: dt*v (1e-9..1e-6 m) is at or below half an ulp of x (1.5e-8..3e-8 m);
@@ -2659,6 +2848,7 @@ __global__ void k_update_pos(SphPtrsT<Real> s)
         // carries only the velocity RELATIVE to the rigid rotation (the rigid
         // part is applied by k_rotor_v), so a pure rotation adds no strain.
         Real vx = s.vx[i], vy = s.vx[N + i], vz = s.vx[2 * N + i];
+        if constexpr (MP) { vx += tv0; vy += tv1; vz += tv2; }
         if (s.itype[i] == Real(sph_rotor_tag))
         {
             const Real rx = s.x[i] - Real(sph_rotor_cx);
@@ -2684,6 +2874,7 @@ __global__ void k_update_pos(SphPtrsT<Real> s)
         return;
     }
     Real vx = s.vx[i], vy = s.vx[N + i], vz = s.vx[2 * N + i];
+    if constexpr (MP) { vx += tv0; vy += tv1; vz += tv2; }
     if (s.itype[i] == Real(sph_rotor_tag))
     {
         const Real rx = s.x[i] - Real(sph_rotor_cx);
@@ -3226,119 +3417,6 @@ void sph_set_cav(int mode, double p_cav, double rho_min, double dp)
     sph_apply_cav();
 }
 
-// ---------------------------------------------------------------------------
-// Three-phase model (SPH_PHASE3), docs/THREEPHASE_PUMP.md.  The host flag is
-// `sph_phase3` (declared in sph.h); the device one is `sph_phase3_dev`.
-// ---------------------------------------------------------------------------
-int sph_phase3 = 0;
-static double sph_c_liq_host = 48.0;
-static double sph_c_gas_host = 48.0;
-static double sph_rho_vap_host = 0.017;
-static double sph_p_min_gas_host = -100000.0;
-static double sph_alpha_max_host = 0.5;
-static double sph_cav_tau3_host = 1.0e-4;
-
-void sph_apply_phase3()
-{
-    cudaMemcpyToSymbol(sph_phase3_dev,  &sph_phase3,          sizeof(int));
-    cudaMemcpyToSymbol(sph_c_liq,       &sph_c_liq_host,      sizeof(double));
-    cudaMemcpyToSymbol(sph_c_gas,       &sph_c_gas_host,      sizeof(double));
-    cudaMemcpyToSymbol(sph_rho_vap,     &sph_rho_vap_host,    sizeof(double));
-    cudaMemcpyToSymbol(sph_p_min_gas,   &sph_p_min_gas_host,  sizeof(double));
-    cudaMemcpyToSymbol(sph_alpha_max,   &sph_alpha_max_host,  sizeof(double));
-    cudaMemcpyToSymbol(sph_cav_tau3,    &sph_cav_tau3_host,   sizeof(double));
-}
-
-void sph_set_phase3(int on, double c_liq, double c_gas, double rho_vap, double p_min_gas,
-                    double alpha_max, double cav_tau)
-{
-    sph_phase3 = on ? 1 : 0;
-    sph_c_liq_host = c_liq;
-    sph_c_gas_host = c_gas;
-    sph_rho_vap_host = rho_vap;
-    sph_p_min_gas_host = p_min_gas;
-    sph_alpha_max_host = alpha_max;
-    sph_cav_tau3_host = cav_tau;
-    sph_apply_phase3();
-}
-
-// ---------------------------------------------------------------------------
-// Zhang et al. (2022) penalty force, Eq. (20)-(22).  hs is the solid spacing (the
-// same as the fluid one here), scale is the user factor on the 0.01 hs/hf term.
-// ---------------------------------------------------------------------------
-static int    sph_penalty_on_host = 0;
-static double sph_penalty_c_host = 0.01;
-static double sph_penalty_invhs_host = 200.0;
-
-void sph_apply_penalty()
-{
-    cudaMemcpyToSymbol(sph_penalty_on,    &sph_penalty_on_host,    sizeof(int));
-    cudaMemcpyToSymbol(sph_penalty_c,     &sph_penalty_c_host,     sizeof(double));
-    cudaMemcpyToSymbol(sph_penalty_invhs, &sph_penalty_invhs_host, sizeof(double));
-}
-
-int sph_wall_n_host = 0;
-static int    sph_tvf_on_host = 0;
-static double sph_tvf_pb_host = 11059.2;
-
-static int    sph_cav_rp_host = 0;
-static double sph_alpha_min_host = 1.0e-4;
-static double sph_rb_min_host = 1.0e-6;
-static double sph_cav_cd_host = 0.02;   // ZGB C_e
-static double sph_cav_n0_host = 1.0e10;
-
-void sph_apply_cav_rp()
-{
-    cudaMemcpyToSymbol(sph_cav_rp,    &sph_cav_rp_host,    sizeof(int));
-    cudaMemcpyToSymbol(sph_alpha_min, &sph_alpha_min_host, sizeof(double));
-    cudaMemcpyToSymbol(sph_rb_min,    &sph_rb_min_host,    sizeof(double));
-    cudaMemcpyToSymbol(sph_cav_cd,    &sph_cav_cd_host,    sizeof(double));
-    cudaMemcpyToSymbol(sph_cav_n0,    &sph_cav_n0_host,    sizeof(double));
-}
-
-void sph_set_cav_rp(int on, double n0, double cd, double amin, double rbmin)
-{
-    sph_cav_rp_host = on ? 1 : 0;
-    if (n0 > 0.0) sph_cav_n0_host = n0;
-    if (cd > 0.0) sph_cav_cd_host = cd;
-    if (amin > 0.0) sph_alpha_min_host = amin;
-    if (rbmin > 0.0) sph_rb_min_host = rbmin;
-    sph_apply_cav_rp();
-}
-
-void sph_apply_wall_n()
-{
-    cudaMemcpyToSymbol(sph_wall_n, &sph_wall_n_host, sizeof(int));
-}
-
-void sph_set_wall_n(int on)
-{
-    sph_wall_n_host = on ? 1 : 0;
-    sph_apply_wall_n();
-}
-
-void sph_apply_tvf()
-{
-    cudaMemcpyToSymbol(sph_tvf_on, &sph_tvf_on_host, sizeof(int));
-    cudaMemcpyToSymbol(sph_tvf_pb, &sph_tvf_pb_host, sizeof(double));
-}
-
-void sph_set_tvf(int on, double pb)
-{
-    sph_tvf_host = on ? 1 : 0;
-    sph_tvf_on_host = on ? 1 : 0;
-    sph_tvf_pb_host = (pb > 0.0) ? pb : 11059.2;
-    sph_apply_tvf();
-}
-
-void sph_set_penalty(int on, double hs, double scale)
-{
-    sph_penalty_on_host = on ? 1 : 0;
-    sph_penalty_invhs_host = (hs > 0.0) ? 1.0 / hs : 200.0;
-    sph_penalty_c_host = 0.01 * scale;          // 0.01 * hs/hf, one resolution
-    sph_apply_penalty();
-}
-
 void sph_cav_bind(const SphVox& v, unsigned char* d_near)
 {
     cudaMemcpyToSymbol(sph_vox, &v, sizeof(SphVox));
@@ -3720,31 +3798,23 @@ void launch_bench_loads(SphPtrsT<Real> s, Real* out, bool scatter, cudaStream_t 
 template <class Real>
 void launch_prepare(SphPtrsT<Real> s, cudaStream_t st)
 {
-    k_prepare<Real><<<nblocks(s.d.num), BLK, 0, st>>>(s);
+    if (sph_phase3)
+        k_prepare<Real, true><<<nblocks(s.d.num), BLK, 0, st>>>(s);
+    else
+        k_prepare<Real><<<nblocks(s.d.num), BLK, 0, st>>>(s);
 }
 
-// Density reinitialisation (Shepard, same-phase): see k_density_reinit.
-template <class Real>
-void launch_density_reinit(SphPtrsT<Real> s, cudaStream_t st)
-{
-    if (s.d.ntotal <= 0) return;
-    k_density_reinit<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
-}
-
-// L1: light-phase density from the particle summation (Rezavand 2020 Eq. 4).
 template <class Real>
 void launch_gas_density(SphPtrsT<Real> s, cudaStream_t st)
 {
-    if (sph_phase3 == 0 || sph_tvf_host == 0 || s.d.ntotal <= 0) return;
     k_gas_density<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
 }
 
-// L2: transport-velocity update for the light phase (Rezavand 2020 Eq. 11-12).
 template <class Real>
-void launch_tvf_update(SphPtrsT<Real> s, cudaStream_t st)
+void launch_density_reinit(SphPtrsT<Real> s, cudaStream_t st)
 {
-    if (sph_tvf_host == 0 || sph_phase3 == 0 || s.d.ntotal <= 0) return;
-    k_tvf_update<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+    k_density_reinit_a<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+    k_density_reinit_b<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
 }
 
 template <class Real>
@@ -3786,34 +3856,6 @@ static void launch_pass1_fluid_t(SphPtrsT<Real> s, cudaStream_t st)
     const int sorted = (sph_sorted_threads < 0)
                            ? (sizeof(Real) < sizeof(double) ? 1 : 0)
                            : sph_sorted_threads;
-    // Three-phase: the impedance Riemann solver (MP = true).  SPH_CAV and
-    // SPH_PHASE3 are mutually exclusive (the host rejects both), so the CAV
-    // instantiations compile this branch out entirely.
-    if constexpr (!CAV)
-    {
-        if (sph_phase3_dev != 0)
-        {
-            if (sorted)
-            {
-                k_pass1_fluid_body<Real, false, true, false, RAMP, true>
-                    <<<nblocks(s.d.numP), BLK, 0, st>>>(s);
-                return;
-            }
-            if constexpr (sizeof(Real) >= sizeof(double))
-            {
-                if (sph_use_fluid_list && s.fwidth > 0)
-                {
-                    k_fluid_nbr_build<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
-                    k_pass1_fluid_body<Real, true, false, false, RAMP, true>
-                        <<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
-                    return;
-                }
-            }
-            k_pass1_fluid_body<Real, false, false, false, RAMP, true>
-                <<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
-            return;
-        }
-    }
     if (sorted)
     {
         k_pass1_fluid_body<Real, false, true, CAV, RAMP><<<nblocks(s.d.numP), BLK, 0, st>>>(s);
@@ -3837,9 +3879,37 @@ static void launch_pass1_fluid_t(SphPtrsT<Real> s, cudaStream_t st)
     }
 }
 
+// XM != 0: the extended pass-1 bodies (bit 1 multi-phase, bit 2 the Zhang 2022
+// wall extras).  The host refuses SPH_CAV and SPH_LITERALFLUID with them; the
+// fp64 neighbour list is a speed option only, so these use the fused walk, in
+// the cell-sorted order where the build would use it.
+template <class Real, bool RAMP, int XM>
+static void launch_pass1_fluid_xm(SphPtrsT<Real> s, cudaStream_t st)
+{
+    const int sorted = (sph_sorted_threads < 0)
+                           ? (sizeof(Real) < sizeof(double) ? 1 : 0)
+                           : sph_sorted_threads;
+    if (sorted)
+        k_pass1_fluid_body<Real, false, true, false, RAMP, XM><<<nblocks(s.d.numP), BLK, 0, st>>>(s);
+    else
+        k_pass1_fluid_body<Real, false, false, false, RAMP, XM><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s);
+}
+template <class Real, int XM>
+static void launch_pass1_fluid_xm_r(SphPtrsT<Real> s, cudaStream_t st)
+{
+    if (sph_rotor_al_host != 0.0) launch_pass1_fluid_xm<Real, true, XM>(s, st);
+    else                          launch_pass1_fluid_xm<Real, false, XM>(s, st);
+}
+
 template <class Real>
 void launch_pass1_fluid(SphPtrsT<Real> s, cudaStream_t st)
 {
+    // the switches are host mirrors: a __device__ flag read here would be the
+    // host shadow copy, always 0 (review C46)
+    const int xm = (sph_phase3 ? 1 : 0) | (sph_wallx_host ? 2 : 0);
+    if (xm == 1) { launch_pass1_fluid_xm_r<Real, 1>(s, st); return; }
+    if (xm == 2) { launch_pass1_fluid_xm_r<Real, 2>(s, st); return; }
+    if (xm == 3) { launch_pass1_fluid_xm_r<Real, 3>(s, st); return; }
     const bool ramp = (sph_rotor_al_host != 0.0);
     if (sph_cav_mode == 2)
     {
@@ -3890,7 +3960,10 @@ void launch_pass2_solid(SphPtrsT<Real> s, cudaStream_t st)
 template <class Real>
 void launch_update_fluid(SphPtrsT<Real> s, cudaStream_t st)
 {
-    k_update_fluid<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s, sph_reflect_guard);
+    if (sph_phase3)
+        k_update_fluid<Real, true><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s, sph_reflect_guard);
+    else
+        k_update_fluid<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s, sph_reflect_guard);
 }
 
 template <class Real>
@@ -3902,7 +3975,10 @@ void launch_update_solid(SphPtrsT<Real> s, cudaStream_t st)
 template <class Real>
 void launch_update_pos(SphPtrsT<Real> s, cudaStream_t st)
 {
-    k_update_pos<Real><<<nblocks(s.d.num), BLK, 0, st>>>(s);
+    if (sph_phase3)
+        k_update_pos<Real, true><<<nblocks(s.d.num), BLK, 0, st>>>(s);
+    else
+        k_update_pos<Real><<<nblocks(s.d.num), BLK, 0, st>>>(s);
 }
 
 template <class Real>
@@ -3990,6 +4066,78 @@ void sph_set_h_cap(double cap)
     cudaMemcpyToSymbol(sph_h_cap, &cap, sizeof(double));
 }
 
+// ---------------------------------------------------------------------------
+// Multi-phase model and the Zhang (2022) wall extras.  The device symbols are
+// per GPU: the apply functions upload the stored host copy again, and they keep
+// the host mirrors the launchers read (sph_phase3, sph_wallx_host).
+// ---------------------------------------------------------------------------
+static SphPhase3Params sph_mp_params_host;
+static int    sph_penalty_on_host = 0, sph_wall_n_host = 0;
+static double sph_penalty_c_host = 0.01, sph_penalty_invhs_host = 200.0;
+
+void sph_set_phase3(const SphPhase3Params& P)
+{
+    sph_mp_params_host = P;
+    sph_apply_phase3();
+}
+void sph_apply_phase3()
+{
+    const SphPhase3Params& P = sph_mp_params_host;
+    sph_phase3 = P.on ? 1 : 0;
+    const int    on    = sph_phase3;
+    const int    tvf   = (P.on && P.tvf) ? 1 : 0;
+    const double relax = (P.cav_tau > 0.0) ? exp(-(double)SPH_DT / P.cav_tau) : 0.0;
+    const double rbk   = (P.cav_n0 > 0.0) ? 3.0 / (4.0 * SPH_PI_ * P.cav_n0) : 0.0;
+    const double isig  = (P.sigma0 > 0.0) ? 1.0 / P.sigma0 : 0.0;
+    cudaMemcpyToSymbol(sph_mp_on,   &on,           sizeof(int));
+    cudaMemcpyToSymbol(sph_mp_cl,   &P.c_liq,      sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_patm, &P.p_atm,      sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_gam,  &P.gas_gamma,  sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_clin, &P.c_gas_lin,  sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_rhov, &P.rho_vap,    sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_amax, &P.alpha_max,  sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_relax, &relax,       sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_rp,   &P.cav_rp,     sizeof(int));
+    cudaMemcpyToSymbol(sph_mp_rbk,  &rbk,          sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_cv,   &P.cav_cv,     sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_cc,   &P.cav_cc,     sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_anuc, &P.alpha_nuc,  sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_tvf,  &tvf,          sizeof(int));
+    cudaMemcpyToSymbol(sph_mp_pb,   &P.tvf_pb,     sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_isig, &isig,         sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_dp,   &P.dp,         sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_open, &P.open,       sizeof(int));
+    const double pbm = (P.pb_mom >= 0.0) ? P.pb_mom : P.p_atm;
+    cudaMemcpyToSymbol(sph_mp_pbm,  &pbm,          sizeof(double));
+    cudaMemcpyToSymbol(sph_mp_pbt,  &P.pb_tic,     sizeof(int));
+    cudaMemcpyToSymbol(sph_mp_pfl,  &P.pb_floor,   sizeof(double));
+}
+
+void sph_set_penalty(int on, double hs, double scale)
+{
+    sph_penalty_on_host = on ? 1 : 0;
+    sph_penalty_invhs_host = (hs > 0.0) ? 1.0 / hs : 200.0;
+    sph_penalty_c_host = 0.01 * scale;          // 0.01 hs/hf, one resolution
+    sph_apply_penalty();
+}
+void sph_apply_penalty()
+{
+    cudaMemcpyToSymbol(sph_penalty_on,    &sph_penalty_on_host,    sizeof(int));
+    cudaMemcpyToSymbol(sph_penalty_c,     &sph_penalty_c_host,     sizeof(double));
+    cudaMemcpyToSymbol(sph_penalty_invhs, &sph_penalty_invhs_host, sizeof(double));
+    sph_wallx_host = (sph_penalty_on_host || sph_wall_n_host) ? 1 : 0;
+}
+void sph_set_wall_n(int on)
+{
+    sph_wall_n_host = on ? 1 : 0;
+    sph_apply_wall_n();
+}
+void sph_apply_wall_n()
+{
+    cudaMemcpyToSymbol(sph_wall_n, &sph_wall_n_host, sizeof(int));
+    sph_wallx_host = (sph_penalty_on_host || sph_wall_n_host) ? 1 : 0;
+}
+
 template <class Real>
 void launch_rotor_unrotate(SphPtrsT<Real> s, Real theta, cudaStream_t st)
 {
@@ -4012,6 +4160,13 @@ void launch_pass2(SphPtrsT<Real> s, cudaStream_t st)
 template <class Real>
 void launch_update(SphPtrsT<Real> s, cudaStream_t st)
 {
+    if (sph_phase3)
+    {
+        k_update_fluid<Real, true><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s, sph_reflect_guard);
+        k_update_solid<Real><<<nblocks(s.d.solnum), BLK, 0, st>>>(s, s.d.ntotal);
+        k_update_pos<Real, true><<<nblocks(s.d.num), BLK, 0, st>>>(s);
+        return;
+    }
     k_update_fluid<Real><<<nblocks(s.d.ntotal), BLK, 0, st>>>(s, sph_reflect_guard);
     k_update_solid<Real><<<nblocks(s.d.solnum), BLK, 0, st>>>(s, s.d.ntotal);
     k_update_pos<Real><<<nblocks(s.d.num), BLK, 0, st>>>(s);
@@ -4123,9 +4278,8 @@ void launch_disp_store(const unsigned long long* d_max, double* d_out, cudaStrea
     template void launch_nbr_list<Real>(SphPtrsT<Real>, int, int*, int*, cudaStream_t); \
     template void launch_bench_loads<Real>(SphPtrsT<Real>, Real*, bool, cudaStream_t);   \
     template void launch_prepare<Real>(SphPtrsT<Real>, cudaStream_t);                   \
-    template void launch_density_reinit<Real>(SphPtrsT<Real>, cudaStream_t);            \
     template void launch_gas_density<Real>(SphPtrsT<Real>, cudaStream_t);               \
-    template void launch_tvf_update<Real>(SphPtrsT<Real>, cudaStream_t);                \
+    template void launch_density_reinit<Real>(SphPtrsT<Real>, cudaStream_t);            \
     template void launch_pass1<Real>(SphPtrsT<Real>, cudaStream_t);                     \
     template void launch_pass1_fluid<Real>(SphPtrsT<Real>, cudaStream_t);               \
     template void launch_pass1_solid<Real>(SphPtrsT<Real>, cudaStream_t);               \

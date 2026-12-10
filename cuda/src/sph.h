@@ -189,17 +189,23 @@ struct SphPtrsT
     // Per-particle smoothing length (fluid: h0*(rho0/rho)^(1/3), capped;
     // solids/walls: h0).  The neighbour grid uses cs = 3*h0*h_cap.
     Real* h;
-    // L2 (Rezavand 2020 Eq. 11-12): transport-velocity formulation for the light
-    // phase.  vt is the advection velocity, Atr the extra stress rho v (vt - v)
-    // (3x3, component-major like A/F).  Only gas particles use them.
-    Real* vt;       // [3*NUM]
-    Real* Atr;      // [9*NUM]
-    // Three-phase: per-particle sound speed (liquid SPH_C_LIQ, gas SPH_C_GAS;
-    // refreshed by k_prepare).  Read only by the MP (impedance) Riemann branch,
-    // so the single-phase path never touches it.  See docs/THREEPHASE_PUMP.md.
+    // Light-phase transport velocity (Rezavand 2020 Eq. 11-12): the correction
+    // dv = vt_transport - v of every gas particle, component-major [3*NUM].
+    // The multi-phase pass 1 writes this step's correction into vtn and reads
+    // the previous step's from vt (the A = rho v (x) dv extra stress of the
+    // neighbours), so no thread reads a slot another thread is writing; the
+    // host swaps the two pointers after every step.  Liquid entries stay 0.
+    Real* vt;       // [3*NUM]  previous step (read)
+    Real* vtn;      // [3*NUM]  this step (written by pass 1, read by update_pos)
+    // Multi-phase: per-particle sound speed of the phase EOS (liquid: frozen
+    // mixture c_l / sqrt(1 - alpha); gas: sqrt(gamma (p + p_atm) / rho)),
+    // refreshed by k_prepare.  Read only by the multi-phase pair kernel, so the
+    // single-phase path never touches it.  See review/Claude/MULTIPHASE-2026-12-08.md.
     Real* c;
-    // Numerical cavitation marker (0 = liquid, 1 = cavity seed).  Seeded once
-    // from the neighbour count; used by k_prepare to blend p toward p_vap.
+    // SPH_PHASE3: vapour volume fraction of a liquid particle (homogeneous
+    // liquid-vapour mixture, 0 <= alpha <= alpha_max).  Solver state, carried by
+    // the checkpoint.  SPH_CAV_ALPHA (single phase) uses the same array as its
+    // numerical cavity marker; the two are mutually exclusive.
     Real* alpha;
     // Diagnostic only (Adami/legacy rigid walls): weighted sum of the fluid-wall
     // interface pressure PM and its kernel weight.  After pass1 the finalize
@@ -313,17 +319,60 @@ __device__ __forceinline__ bool sph_is_liq(const SphPtrsT<Real>& s, int q)
     return t > Real(0.0) && t <= Real(2.5);
 }
 
-// 1 = the three-phase model (SPH_PHASE3).  0 leaves every expression of the
-// single-phase solver untouched, bit for bit.
+// ---------------------------------------------------------------------------
+// Multi-phase model (SPH_PHASE3): liquid water carrying a vapour volume
+// fraction (itype 2) and a discrete gas, air (itype 3), next to the solids.
+// The algorithm and its references are in review/Claude/MULTIPHASE-2026-12-08.md.
+// In short:
+//   EOS       liquid  p = c_l^2 (rho_l - rho0),  rho_l = (rho - alpha rho_v)/(1 - alpha),
+//                     floored at p_vap (gauge)
+//             gas     p = p_atm ((rho/rho0)^gamma - 1)  (ideal gas, gauge), or the
+//                     linear R20 form c_g^2 (rho - rho0) when SPH_C_GAS is given
+//   pairs     acoustic (impedance) Riemann solver, Rezavand et al. 2020 Eq. 8,
+//             for every pair; wall ghosts take the fluid's own phase
+//   density   liquid: continuity; gas: normalised summation rho0 sigma/sigma0
+//   gas       transport-velocity formulation (R20 Eq. 11-12)
+//   tension   each particle's pressure in its own forces is max(p_i, p_f),
+//             p_f = 5 kPa (tensile instability control with a floor)
+//   voids     the support of a liquid particle is completed with vapour at
+//             p_vap, that of a gas particle with the atmosphere (0 gauge)
+//   vapour    alpha follows the vapour volume; Schnerr-Sauer (or relaxation)
+//             transfer bounded by the equilibrium fraction
+// 0 leaves every expression of the single-phase solver untouched, bit for bit.
+// ---------------------------------------------------------------------------
 extern int sph_phase3;
-// Liquid and gas sound speed, the vapour density (HEM) and the gas pressure
-// floor (Pa gauge; -101325 would be a full vacuum, the default is -100 kPa).
-void sph_set_phase3(int on, double c_liq, double c_gas, double rho_vap, double p_min_gas,
-                    double alpha_max, double cav_tau);
+struct SphPhase3Params
+{
+    int    on = 0;
+    double c_liq = SPH_C0;      // liquid sound speed (the build's c0)
+    double p_atm = 101325.0;    // absolute ambient pressure [Pa]; the gauge zero
+    double gas_gamma = 1.0;     // polytropic exponent of the gas (1 = isothermal)
+    double c_gas_lin = 0.0;     // > 0: linear gas EOS with this c (R20 "same c")
+    double rho_vap = 0.0173;    // saturated vapour density [kg/m3] (20 C)
+    double alpha_max = 0.5;     // largest vapour volume fraction of a particle
+    double cav_tau = 1.0e-4;    // relaxation time of the equilibrium transfer [s]
+    int    cav_rp = 0;          // 1 = Schnerr-Sauer transfer rate
+    double cav_n0 = 1.0e13;     // bubble number density [1/m3]
+    double cav_cv = 1.0;        // vaporisation coefficient
+    double cav_cc = 1.0;        // condensation coefficient
+    double alpha_nuc = 4.19e-5; // nucleation volume fraction (R0 = 1 um at n0)
+    int    tvf = 1;             // light-phase transport velocity
+    double tvf_pb = 0.0;        // > 0: background pressure p_b [Pa]; 0: 4 rho0 c_g0^2
+    double sigma0 = 0.0;        // lattice number density sum_j W_ij (incl. self)
+    double dp = 0.0;            // a liquid within dp of p_vap borders vapour [Pa]; 0: max(1000, -p_vap/2)
+    int    open = 1;            // 1: a liquid void may be the atmosphere (open tanks); 0: always vapour
+    int    pb_tic = 1;          // 1: per-particle background max(0, pb_floor - p_i) (default)
+    double pb_floor = 5000.0;   // its floor of the effective pressure [Pa]
+    double pb_mom = -1.0;       // pb_tic == 0: constant background [Pa]; < 0: p_atm
+};
+void sph_set_phase3(const SphPhase3Params& P);
+void sph_apply_phase3();
 // Zhang et al. (2022) Eq. (20)-(22) solid-boundary penalty force (SPH_PENALTY).
 void sph_set_penalty(int on, double hs, double scale);
 void sph_apply_penalty();
-void sph_apply_phase3();
+// The wall extras (SPH_WALL_N, SPH_PENALTY) run in their own pass-1
+// instantiation; this host mirror tells the launcher.
+extern int sph_wallx_host;
 
 // ---------------------------------------------------------------------------
 // P13: Pia and solidPack hold one slot per *solid* particle, not one per index
@@ -708,20 +757,17 @@ template <class Real> void launch_solid_pair_fill(SphPtrsT<Real> s, int* d_cur, 
 template <class Real> void launch_fluid_nbr_build(SphPtrsT<Real> s, cudaStream_t st);
 template <class Real> void launch_pass1_fluid_over_list(SphPtrsT<Real> s, cudaStream_t st);
 template <class Real> void launch_prepare(SphPtrsT<Real> s, cudaStream_t st);
-// Shepard density reinitialisation over same-phase neighbours (SPH_REINIT_EVERY).
+// Shepard density filter over same-phase liquid neighbours (SPH_REINIT_EVERY):
+//     rho_i <- sum_j m_j W_ij / sum_j (m_j / rho_j) W_ij        (j = i included)
+// The new values go through a scratch array (drhodt), so no thread reads a
+// density another thread has already overwritten.
 template <class Real> void launch_density_reinit(SphPtrsT<Real> s, cudaStream_t st);
-// L1: light-phase density from the particle summation (Rezavand 2020 Eq. 4).
+// Multi-phase: the gas density from the normalised summation rho0 sigma/sigma0
+// (Rezavand 2020 Eq. 4), after the positions have moved.
 template <class Real> void launch_gas_density(SphPtrsT<Real> s, cudaStream_t st);
-// L2: transport-velocity update for the light phase (Rezavand 2020 Eq. 11-12).
-template <class Real> void launch_tvf_update(SphPtrsT<Real> s, cudaStream_t st);
-void sph_set_tvf(int on, double pb);
-// L3: fluid-solid Riemann along the wall normal + no-suction ghost floor.
+// Z22 Eq. 15-17: fluid-solid Riemann along the wall normal + no-suction ghost.
 void sph_set_wall_n(int on);
-// L6: Schnerr-Sauer cavitation source with nucleation seed and volume coupling.
-void sph_set_cav_rp(int on, double n0, double cd, double alpha_min, double rb_min);
-void sph_apply_cav_rp();
 void sph_apply_wall_n();
-void sph_apply_tvf();
 template <class Real> void launch_pass1(SphPtrsT<Real> s, cudaStream_t st);
 // individual kernels (used by the benchmark mode)
 template <class Real> void launch_pass1_fluid(SphPtrsT<Real> s, cudaStream_t st);
